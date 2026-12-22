@@ -1,0 +1,10 @@
+{
+  "productName": "HoldPoint",
+  "version": "0.1.0",
+  "identifier": "com.holdpoint.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../ui"
+  }
+}

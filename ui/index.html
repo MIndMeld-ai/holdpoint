@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HoldPoint</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xterm/5.3.0/xterm.min.js" integrity="sha512-0QEXVRoaI/5nCRwR8cfwdU6nTqrCHyFk5WxXlDms8acdI6bbVtnGuS319uuJLjWc+C8vBZwT4fPvyNGfZ6X9NA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+</head>
+<body>
+  <header>
+    <h1>HoldPoint</h1>
+    <div class="agent-selector">
+      <label for="agent-select">Agent:</label>
+      <select id="agent-select">
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex CLI</option>
+        <option value="opencode">OpenCode</option>
+      </select>
+    </div>
+  </header>
+
+  <div class="main">
+    <!-- Left pane: ticket queue -->
+    <section class="left">
+      <h2>Tickets</h2>
+      <ul id="ticket-list"></ul>
+    </section>
+
+    <!-- Right pane: terminal view + attention badges -->
+    <section class="right">
+      <h2>Terminal</h2>
+      <div id="terminal" style="height: 100%; border: 1px solid #555;"></div>
+      <div id="badges"></div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

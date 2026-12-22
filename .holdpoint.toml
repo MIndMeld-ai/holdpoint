@@ -1,0 +1,35 @@
+# .holdpoint.toml - Repository-level worktree bootstrap & agent defaults
+[workspace]
+base_branch = "main"
+worktree_dir = "../.holdpoint-worktrees"
+branch_template = "feat/{{ticket_key}}-{{slug}}"
+
+[bootstrap]
+# Copy local secrets/configs that are gitignored
+copy_files = [".env", ".env.local", "config/local.json"]
+
+# Symlink heavy dependency directories to speed up worktree creation
+symlink_dirs = ["node_modules", ".venv", "target"]
+
+# Allocate unique ports per worktree to prevent parallel test/server collisions
+[bootstrap.ports]
+APP_PORT = { start = 4100, step = 10 }
+DB_PORT = { start = 5500, step = 10 }
+
+# Run setup commands inside the newly created worktree
+post_create_commands = [
+  "cp .env.example .env.test",
+  "echo 'PORT=$APP_PORT' >> .env.local"
+]
+
+# Clean up temporary resources when the worktree is removed
+pre_remove_commands = [
+  "docker compose -p holdpoint-{{ticket_key}} down -v"
+]
+
+[agents]
+default = "claude"
+
+[agents.claude]
+command = "claude"
+args = ["--allowedTools", "Edit,Write,BBash(git diff:*)"]
