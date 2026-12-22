@@ -7,12 +7,12 @@
 pub use holdpoint_core::TicketProvider;
 
 use anyhow::{bail, Context, Result};
-use holdpoint_core::{ProviderKind, Ticket, TicketStatus, TicketDetail, TicketComment};
+use holdpoint_core::{Ticket, TicketStatus, TicketDetail, TicketComment, ProviderKind};
 use std::path::PathBuf;
 
-// ===========================================================================
+// ---------------------------------------------------------------------------
 // Local Markdown provider — zero-config tickets from `.md` files.
-// ===========================================================================
+// ---------------------------------------------------------------------------
 
 /// Reads tickets from Markdown files in a directory.
 ///
@@ -36,7 +36,7 @@ impl LocalMarkdownProvider {
     }
 
     fn read_file(&self, id: &str) -> Result<String> {
-        let path = self.ticket_file(id);
+        let path = self.tickets_dir.join(format!("{}.md", id));
         std::fs::read_to_string(&path)
             .with_context(|| format!("Failed reading ticket file {}", path.display()))
     }
@@ -124,9 +124,9 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
     }
 }
 
-// ===========================================================================
+// ---------------------------------------------------------------------------
 // Stub providers — return Err with guidance.
-// ===========================================================================
+// ---------------------------------------------------------------------------
 
 /// Placeholder Jira provider.
 pub struct JiraProvider;
