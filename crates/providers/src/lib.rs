@@ -8,7 +8,13 @@ pub use holdpoint_core::TicketProvider;
 
 use anyhow::{bail, Context, Result};
 use holdpoint_core::{Ticket, TicketStatus, TicketDetail, TicketComment, ProviderKind};
+use chrono::Utc;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::env;
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine;
 
 // ---------------------------------------------------------------------------
 // Local Markdown provider — zero-config tickets from `.md` files.
@@ -36,7 +42,7 @@ impl LocalMarkdownProvider {
     }
 
     fn read_file(&self, id: &str) -> Result<String> {
-        let path = self.tickets_dir.join(format!("{}.md", id));
+        let path = self.ticket_file(id);
         std::fs::read_to_string(&path)
             .with_context(|| format!("Failed reading ticket file {}", path.display()))
     }
@@ -99,7 +105,7 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
                 comments.push(TicketComment {
                     author: String::new(),
                     body: trimmed.to_string(),
-                    created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 });
             } else {
                 description.push_str(trimmed);
@@ -124,51 +130,526 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stub providers — return Err with guidance.
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// GitHub Issues provider
+// ===========================================================================
 
-/// Placeholder Jira provider.
-pub struct JiraProvider;
+/// Reads tickets from a GitHub repository's issue tracker.
+///
+/// Uses the GitHub REST API v3. Reads config from environment variables:
+/// - `GITHUB_TOKEN` — personal access token (required)
+/// - `GITHUB_OWNER` — repo owner/org (required)
+/// - `GITHUB_REPO` — repo name (required)
+#[derive(Debug, Clone)]
+pub struct GitHubIssuesProvider {
+    client: Client,
+    owner: String,
+    repo: String,
+    base_url: String,
+    token: String,
+}
 
-impl holdpoint_core::TicketProvider for JiraProvider {
-    fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
-        bail!("JiraProvider::fetch_tickets not yet implemented; use LocalMarkdownProvider for zero-config tickets")
+impl GitHubIssuesProvider {
+    pub fn new() -> Result<Self> {
+        let owner = env::var("GITHUB_OWNER")
+            .context("GITHUB_OWNER env var is required for GitHubIssuesProvider")?;
+        let repo = env::var("GITHUB_REPO")
+            .context("GITHUB_REPO env var is required for GitHubIssuesProvider")?;
+        let token = env::var("GITHUB_TOKEN")
+            .context("GITHUB_TOKEN env var is required for GitHubIssuesProvider")?;
+        let base_url = env::var("GITHUB_BASE_URL").unwrap_or_else(|_| "https://api.github.com".to_string());
+
+        let client = Client::builder()
+            .user_agent("holdpoint")
+            .build()
+            .context("failed to build GitHub HTTP client")?;
+
+        Ok(Self { client, owner, repo, base_url, token })
     }
-    fn get_ticket_detail(&self, _id: &str) -> Result<Option<TicketDetail>> {
-        bail!("JiraProvider::get_ticket_detail not yet implemented")
+
+    fn issues_url(&self) -> String {
+        format!("{}/repos/{}/{}/issues", self.base_url, self.owner, self.repo)
     }
-    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("JiraProvider::transition_status not yet implemented")
+
+    fn issue_url(&self, id: &str) -> String {
+        format!("{}/repos/{}/{}/issues/{}", self.base_url, self.owner, self.repo, id)
     }
 }
 
-/// Placeholder GitHub Issues provider.
-pub struct GitHubIssuesProvider;
+#[derive(Deserialize)]
+struct GitHubIssue {
+    number: i64,
+    title: String,
+    state: String,
+    html_url: Option<String>,
+    body: Option<String>,
+    user: Option<GitHubUser>,
+    created_at: Option<String>,
+    labels: Option<Vec<GitHubLabel>>,
+}
+
+#[derive(Deserialize)]
+struct GitHubUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubLabel {
+    name: String,
+}
 
 impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
     fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
-        bail!("GitHubIssuesProvider::fetch_tickets not yet implemented; use LocalMarkdownProvider for zero-config tickets")
+        let url = self.issues_url();
+        let issues: Vec<GitHubIssue> = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("token {}", self.token))
+            .query(&[("state", "open"), ("per_page", "100")])
+            .send()
+            .with_context(|| format!("failed to fetch GitHub issues from {url}"))?
+            .error_for_status()
+            .with_context(|| format!("GitHub API returned error for {url}"))?
+            .json()
+            .context("failed to parse GitHub issues response")?;
+
+        let mut tickets = Vec::new();
+        for issue in issues {
+            // Skip pull requests (GitHub returns PRs in the issues endpoint)
+            if issue.html_url.as_ref().map(|u| u.contains("/pull/")).unwrap_or(false) {
+                continue;
+            }
+            tickets.push(Ticket {
+                id: issue.number.to_string(),
+                title: issue.title,
+                status: match issue.state.as_str() {
+                    "open" => TicketStatus::ToDo,
+                    "closed" => TicketStatus::Done,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Github,
+                url: issue.html_url,
+            });
+        }
+        Ok(tickets)
     }
-    fn get_ticket_detail(&self, _id: &str) -> Result<Option<TicketDetail>> {
-        bail!("GitHubIssuesProvider::get_ticket_detail not yet implemented")
+
+    fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
+        let url = self.issue_url(id);
+        let issue: GitHubIssue = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("token {}", self.token))
+            .send()
+            .with_context(|| format!("failed to fetch GitHub issue {id}"))?
+            .error_for_status()
+            .with_context(|| format!("GitHub API returned error for issue {id}"))?
+            .json()
+            .context("failed to parse GitHub issue response")?;
+
+        let author = issue.user.map(|u| u.login).unwrap_or_default();
+        let description = issue.body.unwrap_or_default();
+        let comments = vec![TicketComment {
+            author,
+            body: description.clone(),
+            created_at: issue.created_at.unwrap_or_default(),
+        }];
+
+        Ok(Some(TicketDetail {
+            ticket: Ticket {
+                id: issue.number.to_string(),
+                title: issue.title,
+                status: match issue.state.as_str() {
+                    "open" => TicketStatus::ToDo,
+                    "closed" => TicketStatus::Done,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Github,
+                url: issue.html_url,
+            },
+            description,
+            comments,
+        }))
     }
+
     fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("GitHubIssuesProvider::transition_status not yet implemented")
+        bail!("transition_status is not yet supported by GitHubIssuesProvider");
     }
 }
 
-/// Placeholder Linear provider.
-pub struct LinearProvider;
+// ===========================================================================
+// Jira provider
+// ===========================================================================
+
+/// Reads tickets from a Jira instance via the REST API v3.
+///
+/// Uses the Jira REST API v3. Reads config from environment variables:
+/// - `JIRA_BASE_URL` — base URL of your Jira instance (e.g. `https://company.atlassian.net`)
+/// - `JIRA_PROJECT_KEY` — project key to query (e.g. `ENG`)
+/// - `JIRA_API_TOKEN` — API token (required)
+/// - `JIRA_EMAIL` — email for Basic auth (required with API token)
+#[derive(Debug, Clone)]
+pub struct JiraProvider {
+    client: Client,
+    base_url: String,
+    project_key: String,
+    email: String,
+    api_token: String,
+}
+
+impl JiraProvider {
+    pub fn new() -> Result<Self> {
+        let base_url = env::var("JIRA_BASE_URL")
+            .context("JIRA_BASE_URL env var is required for JiraProvider")?;
+        let project_key = env::var("JIRA_PROJECT_KEY")
+            .context("JIRA_PROJECT_KEY env var is required for JiraProvider")?;
+        let email = env::var("JIRA_EMAIL")
+            .context("JIRA_EMAIL env var is required for JiraProvider")?;
+        let api_token = env::var("JIRA_API_TOKEN")
+            .context("JIRA_API_TOKEN env var is required for JiraProvider")?;
+
+        let client = Client::builder()
+            .user_agent("holdpoint")
+            .build()
+            .context("failed to build Jira HTTP client")?;
+
+        Ok(Self { client, base_url, project_key, email, api_token })
+    }
+
+    fn search_url(&self) -> String {
+        format!("{}/rest/api/3/search", self.base_url)
+    }
+
+    fn issue_url(&self, id: &str) -> String {
+        format!("{}/rest/api/3/issue/{}", self.base_url, id)
+    }
+}
+
+#[derive(Deserialize)]
+struct JiraSearchResponse {
+    issues: Vec<JiraIssue>,
+    total: i64,
+}
+
+#[derive(Deserialize)]
+struct JiraIssue {
+    key: String,
+    fields: JiraIssueFields,
+}
+
+#[derive(Deserialize)]
+struct JiraIssueFields {
+    summary: String,
+    status: JiraStatus,
+    description: Option<JiraContent>,
+    created: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JiraStatus {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct JiraContent {
+    #[serde(default)]
+    content: Option<Vec<JiraContentBlock>>,
+}
+
+#[derive(Deserialize)]
+struct JiraContentBlock {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl holdpoint_core::TicketProvider for JiraProvider {
+    fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
+        let jql = format!("project = {} ORDER BY created DESC", self.project_key);
+        let response: JiraSearchResponse = self
+            .client
+            .get(&self.search_url())
+            .header("Authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))))
+            .query(&[("jql", jql.as_str()), ("maxResults", "100")])
+            .send()
+            .with_context(|| format!("failed to search Jira issues at {}", self.search_url()))?
+            .error_for_status()
+            .with_context(|| format!("Jira API returned error for search {}", self.search_url()))?
+            .json()
+            .context("failed to parse Jira search response")?;
+
+        let mut tickets = Vec::new();
+        for issue in response.issues {
+            let id = issue.key.clone();
+            let url_value = format!("{}/browse/{}", self.base_url, id);
+            tickets.push(Ticket {
+                id,
+                title: issue.fields.summary,
+                status: match issue.fields.status.name.as_str() {
+                    "To Do" => TicketStatus::ToDo,
+                    "In Progress" => TicketStatus::InProgress,
+                    "In Review" => TicketStatus::InReview,
+                    "Done" => TicketStatus::Done,
+                    "Closed" => TicketStatus::Closed,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Jira,
+                url: Some(url_value),
+            });
+        }
+        Ok(tickets)
+    }
+
+    fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
+        let issue: JiraIssue = self
+            .client
+            .get(&self.issue_url(id))
+            .header("Authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))))
+            .send()
+            .with_context(|| format!("failed to fetch Jira issue {id}"))?
+            .error_for_status()
+            .with_context(|| format!("Jira API returned error for issue {id}"))?
+            .json()
+            .context("failed to parse Jira issue response")?;
+
+        let description = issue
+            .fields
+            .description
+            .and_then(|d| d.content)
+            .map(|blocks| {
+                blocks
+                    .into_iter()
+                    .filter_map(|b| b.text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let url_value = format!("{}/browse/{}", self.base_url, issue.key);
+        let comments = vec![TicketComment {
+            author: String::new(),
+            body: description.clone(),
+            created_at: issue.fields.created.unwrap_or_default(),
+        }];
+
+        Ok(Some(TicketDetail {
+            ticket: Ticket {
+                id: issue.key,
+                title: issue.fields.summary,
+                status: match issue.fields.status.name.as_str() {
+                    "To Do" => TicketStatus::ToDo,
+                    "In Progress" => TicketStatus::InProgress,
+                    "In Review" => TicketStatus::InReview,
+                    "Done" => TicketStatus::Done,
+                    "Closed" => TicketStatus::Closed,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Jira,
+                url: Some(url_value.clone()),
+            },
+            description,
+            comments,
+        }))
+    }
+
+    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
+        bail!("transition_status is not yet supported by JiraProvider");
+    }
+}
+
+// ===========================================================================
+// Linear provider
+// ===========================================================================
+
+/// Reads tickets from Linear via the GraphQL API.
+///
+/// Uses Linear's GraphQL API. Reads config from environment variables:
+/// - `LINEAR_API_TOKEN` — Linear API token (required)
+#[derive(Debug, Clone)]
+pub struct LinearProvider {
+    client: Client,
+    api_url: String,
+    token: String,
+}
+
+impl LinearProvider {
+    pub fn new() -> Result<Self> {
+        let token = env::var("LINEAR_API_TOKEN")
+            .context("LINEAR_API_TOKEN env var is required for LinearProvider")?;
+        let api_url = env::var("LINEAR_API_URL").unwrap_or_else(|_| "https://api.linear.app/graphql".to_string());
+
+        let client = Client::builder()
+            .user_agent("holdpoint")
+            .build()
+            .context("failed to build Linear HTTP client")?;
+
+        Ok(Self { client, api_url, token })
+    }
+}
+
+// GraphQL request/response types
+#[derive(Serialize)]
+struct LinearGraphQLRequest {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct LinearGraphQLResponse<T> {
+    data: Option<T>,
+    errors: Option<Vec<LinearGraphQLError>>,
+}
+
+#[derive(Deserialize)]
+struct LinearGraphQLError {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct LinearIssuesData {
+    issues: LinearIssueConnection,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueConnection {
+    nodes: Vec<LinearIssue>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssue {
+    id: String,
+    identifier: String,
+    title: String,
+    state: LinearState,
+    url: String,
+    createdAt: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LinearState {
+    name: String,
+    #[serde(default)]
+    type_: Option<String>,
+}
 
 impl holdpoint_core::TicketProvider for LinearProvider {
     fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
-        bail!("LinearProvider::fetch_tickets not yet implemented; use LocalMarkdownProvider for zero-config tickets")
+        let query = r#"
+            query {
+                issues(first: 100, orderBy: createdAt) {
+                    nodes {
+                        id
+                        identifier
+                        title
+                        state { name type }
+                        url
+                        createdAt
+                        description
+                    }
+                }
+            }
+        "#;
+
+        let response: LinearGraphQLResponse<LinearIssuesData> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest {
+                query: query.to_string(),
+            })
+            .send()
+            .with_context(|| format!("failed to query Linear GraphQL at {}", self.api_url))?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+
+        if let Some(errors) = response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+
+        let data = response.data.context("Linear GraphQL returned no data")?;
+        let mut tickets = Vec::new();
+        for issue in data.issues.nodes {
+            tickets.push(Ticket {
+                id: issue.identifier,
+                title: issue.title,
+                status: match issue.state.type_.as_deref() {
+                    Some("started") => TicketStatus::InProgress,
+                    Some("completed") => TicketStatus::Done,
+                    Some("canceled") => TicketStatus::Closed,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Linear,
+                url: Some(issue.url),
+            });
+        }
+        Ok(tickets)
     }
-    fn get_ticket_detail(&self, _id: &str) -> Result<Option<TicketDetail>> {
-        bail!("LinearProvider::get_ticket_detail not yet implemented")
+
+    fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
+        let query = format!(
+            r#"{{
+                issue(idOrKey: "{id}") {{
+                    id
+                    identifier
+                    title
+                    state {{ name type }}
+                    url
+                    createdAt
+                    description
+                }}
+            }}"#
+        );
+
+        let response: LinearGraphQLResponse<LinearIssue> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest {
+                query,
+            })
+            .send()
+            .with_context(|| format!("failed to query Linear GraphQL at {}", self.api_url))?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+
+        if let Some(errors) = response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+
+        let issue = match response.data {
+            Some(issue) => issue,
+            None => return Ok(None),
+        };
+
+        let description = issue.description.unwrap_or_default();
+        let comments = vec![TicketComment {
+            author: String::new(),
+            body: description.clone(),
+            created_at: issue.createdAt.unwrap_or_default(),
+        }];
+
+        Ok(Some(TicketDetail {
+            ticket: Ticket {
+                id: issue.identifier,
+                title: issue.title,
+                status: match issue.state.type_.as_deref() {
+                    Some("started") => TicketStatus::InProgress,
+                    Some("completed") => TicketStatus::Done,
+                    Some("canceled") => TicketStatus::Closed,
+                    _ => TicketStatus::ToDo,
+                },
+                provider: ProviderKind::Linear,
+                url: Some(issue.url),
+            },
+            description,
+            comments,
+        }))
     }
+
     fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("LinearProvider::transition_status not yet implemented")
+        bail!("transition_status is not yet supported by LinearProvider");
     }
 }
