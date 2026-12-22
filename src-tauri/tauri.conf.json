@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "identifier": "com.holdpoint.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "echo 'HoldPoint: no dev server; serving static frontend'",
+    "beforeBuildCommand": "echo 'HoldPoint: no build step'",
     "frontendDist": "../ui"
   }
 }
