@@ -653,3 +653,68 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         bail!("transition_status is not yet supported by LinearProvider");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Provider factory
+// ---------------------------------------------------------------------------
+
+/// Create a configured provider from the repo root's `.holdpoint.toml`.
+///
+/// Reads the `[provider]` section and returns the appropriate provider
+/// instance (or a default LocalMarkdownProvider when unconfigured).
+pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_core::TicketProvider>> {
+    // Default: LocalMarkdownProvider
+    let tickets_dir = match std::env::var("HOLDPOINT_TICKETS_DIR") {
+        Ok(v) => v,
+        Err(_) => ".".to_string(),
+    };
+
+    let config_path = repo_root.join(".holdpoint.toml");
+    if !config_path.exists() {
+        return Ok(Box::new(LocalMarkdownProvider::new(tickets_dir)));
+    }
+
+    let raw = std::fs::read_to_string(&config_path)
+        .context("failed reading .holdpoint.toml")?;
+    let v: toml::Value = raw.parse().context("invalid TOML in .holdpoint.toml")?;
+    let provider_type = v
+        .get("provider")
+        .and_then(|p| p.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("local")
+        .to_string();
+
+    match provider_type.as_str() {
+        "github" => {
+            let owner = v
+                .get("provider")
+                .and_then(|p| p.get("github_owner"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("your-org")
+                .to_string();
+            let repo = v
+                .get("provider")
+                .and_then(|p| p.get("github_repo"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("your-repo")
+                .to_string();
+            env::set_var("GITHUB_OWNER", &owner);
+            env::set_var("GITHUB_REPO", &repo);
+            Ok(Box::new(GitHubIssuesProvider::new()?))
+        }
+        "jira" => {
+            let base_url = v
+                .get("provider")
+                .and_then(|p| p.get("jira_base_url"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("https://your-domain.atlassian.net")
+                .to_string();
+            env::set_var("JIRA_BASE_URL", &base_url);
+            Ok(Box::new(JiraProvider::new()?))
+        }
+        "linear" => {
+            Ok(Box::new(LinearProvider::new()?))
+        }
+        _ => Ok(Box::new(LocalMarkdownProvider::new(tickets_dir))),
+    }
+}

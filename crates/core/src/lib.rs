@@ -123,3 +123,19 @@ pub trait AgentRunner: Send + Sync + std::any::Any {
     /// Detect the current agent state from a PTY output chunk.
     fn detect_state(&self, pty_chunk: &str) -> AgentState;
 }
+
+/// Provides `TicketProvider` for a `Box<dyn TicketProvider>`, enabling the provider
+/// to be stored in containers or passed across interfaces without knowing the concrete type.
+impl TicketProvider for Box<dyn TicketProvider> {
+    fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
+        self.as_ref().fetch_tickets()
+    }
+
+    fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
+        self.as_ref().get_ticket_detail(id)
+    }
+
+    fn transition_status(&self, id: &str, status: &str) -> Result<()> {
+        self.as_ref().transition_status(id, status)
+    }
+}

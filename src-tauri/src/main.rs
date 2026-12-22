@@ -7,9 +7,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use holdpoint_core::{Ticket, TicketProvider, TicketDetail};
-use providers::LocalMarkdownProvider;
+use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
 use storage::SessionStore;
+use std::path::Path;
 
 fn main() {
     tauri::Builder::default()
@@ -23,17 +24,29 @@ fn main() {
         .expect("error while running tauri application");
 }
 
-/// Fetch tickets from the default markdown tickets dir (repo root).
+/// Resolve the configured TicketProvider from `.holdpoint.toml` (or env fallbacks).
+fn resolve_provider(repo_root: &Path) -> Box<dyn TicketProvider> {
+    match create_provider(repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Warning: failed to create configured provider ({}), falling back to LocalMarkdownProvider: {}", e, std::backtrace::Backtrace::force_capture());
+            let _ = repo_root; // suppress unused
+            Box::new(LocalMarkdownProvider::new("."))
+        }
+    }
+}
+
+/// Fetch tickets from the configured provider (default: LocalMarkdownProvider).
 #[tauri::command]
 async fn fetch_tickets() -> Result<Vec<Ticket>, String> {
-    let provider = LocalMarkdownProvider::new(".");
+    let provider = resolve_provider(std::path::Path::new("."));
     TicketProvider::fetch_tickets(&provider).map_err(|e| e.to_string())
 }
 
 /// Get a ticket detail by id.
 #[tauri::command]
 async fn get_ticket_detail(id: String) -> Result<Option<TicketDetail>, String> {
-    let provider = LocalMarkdownProvider::new(".");
+    let provider = resolve_provider(std::path::Path::new("."));
     TicketProvider::get_ticket_detail(&provider, &id).map_err(|e| e.to_string())
 }
 

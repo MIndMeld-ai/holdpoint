@@ -4,6 +4,26 @@ base_branch = "main"
 worktree_dir = "../.holdpoint-worktrees"
 branch_template = "feat/{{ticket_key}}-{{slug}}"
 
+[provider]
+# Supported: "local", "github", "jira", "linear"
+type = "local"
+# Local markdown provider settings
+tickets_dir = "."
+
+# GitHub Issues provider settings (used when type = "github")
+# Requires: GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO env vars
+# github_owner = "your-org"
+# github_repo = "your-repo"
+
+# Jira provider settings (used when type = "jira")
+# Requires: JIRA_BASE_URL, JIRA_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN env vars
+# jira_base_url = "https://your-company.atlassian.net"
+# jira_project_key = "ENG"
+
+# Linear provider settings (used when type = "linear")
+# Requires: LINEAR_API_TOKEN env var
+# linear_api_url = "https://api.linear.app/graphql"
+
 [bootstrap]
 # Copy local secrets/configs that are gitignored
 copy_files = [".env", ".env.local", "config/local.json"]
