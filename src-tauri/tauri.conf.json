@@ -3,10 +3,10 @@
   "version": "0.1.0",
   "identifier": "com.holdpoint.app",
   "build": {
-    "beforeDevCommand": "python3 -m http.server 1420 --directory ui",
+    "beforeDevCommand": "python3 scripts/serve_ui.py 1421 ui",
     "beforeBuildCommand": "echo 'HoldPoint: no build step'",
     "frontendDist": "../ui",
-    "devUrl": "http://localhost:1420"
+    "devUrl": "http://localhost:1421"
   },
   "app": {
     "windows": [
