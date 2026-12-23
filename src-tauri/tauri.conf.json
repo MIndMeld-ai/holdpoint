@@ -3,8 +3,23 @@
   "version": "0.1.0",
   "identifier": "com.holdpoint.app",
   "build": {
-    "beforeDevCommand": "echo 'HoldPoint: no dev server; serving static frontend'",
+    "beforeDevCommand": "python3 -m http.server 1420 --directory ui",
     "beforeBuildCommand": "echo 'HoldPoint: no build step'",
-    "frontendDist": "../ui"
+    "frontendDist": "../ui",
+    "devUrl": "http://localhost:1420"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "HoldPoint",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true
+      }
+    ]
   }
 }

@@ -740,6 +740,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct IssueWithProject {
             id: String,
             project: LinearProject,
@@ -747,6 +748,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct LinearProject {
             id: String,
         }
@@ -785,21 +787,25 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct WorkflowStatesData {
             project: LinearWorkflowStates,
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct LinearWorkflowStates {
             workflowStates: LinearStatesConnection,
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct LinearStatesConnection {
             nodes: Vec<LinearWorkflowState>,
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct LinearWorkflowState {
             id: String,
             name: String,
@@ -842,16 +848,19 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct UpdateIssueData {
             issueUpdate: UpdatedIssue,
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct UpdatedIssue {
             issue: UpdatedIssueInner,
         }
 
         #[derive(Deserialize)]
+#[allow(dead_code)]
         struct UpdatedIssueInner {
             id: String,
             identifier: String,
