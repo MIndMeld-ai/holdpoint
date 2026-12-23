@@ -32,9 +32,24 @@ fn main() {
             spawn_agent,
             stream_pty_output,
             get_session_states,
+            transition_ticket,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Find the repo root by walking up from the current dir until `.holdpoint.toml` is found.
+fn repo_root() -> std::path::PathBuf {
+    let mut dir = std::env::current_dir().unwrap_or_default();
+    loop {
+        if dir.join(".holdpoint.toml").exists() {
+            return dir;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    std::env::current_dir().unwrap_or_default()
 }
 
 /// Resolve the configured TicketProvider from `.holdpoint.toml` (or env fallbacks).
@@ -46,7 +61,7 @@ fn resolve_provider(repo_root: &Path) -> Box<dyn TicketProvider> {
                 "Warning: failed to create configured provider ({}), falling back to LocalMarkdownProvider",
                 e
             );
-            Box::new(LocalMarkdownProvider::new("."))
+            Box::new(LocalMarkdownProvider::new(repo_root))
         }
     }
 }
@@ -63,14 +78,14 @@ fn runner_for(agent: &str) -> Box<dyn AgentRunner> {
 /// Fetch tickets from the configured provider (default: LocalMarkdownProvider).
 #[tauri::command]
 async fn fetch_tickets() -> Result<Vec<Ticket>, String> {
-    let provider = resolve_provider(std::path::Path::new("."));
+    let provider = resolve_provider(&repo_root());
     TicketProvider::fetch_tickets(&provider).map_err(|e| e.to_string())
 }
 
 /// Get a ticket detail by id.
 #[tauri::command]
 async fn get_ticket_detail(id: String) -> Result<Option<TicketDetail>, String> {
-    let provider = resolve_provider(std::path::Path::new("."));
+    let provider = resolve_provider(&repo_root());
     TicketProvider::get_ticket_detail(&provider, &id).map_err(|e| e.to_string())
 }
 
@@ -142,6 +157,13 @@ async fn get_session_states(
             })
         })
         .collect())
+}
+
+/// Transition a ticket to a new status on the configured provider.
+#[tauri::command]
+async fn transition_ticket(id: String, status: String) -> Result<(), String> {
+    let provider = resolve_provider(&repo_root());
+    TicketProvider::transition_status(&provider, &id, &status).map_err(|e| e.to_string())
 }
 
 /// Restore persisted sessions from SQLite.

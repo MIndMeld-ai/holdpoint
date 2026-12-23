@@ -1,159 +1,265 @@
 // HoldPoint UI — wired to Tauri commands via window.__TAURI__.invoke.
 // Falls back to mock data when running outside Tauri (e.g. via file://).
 
-const tickets = [
-  { id: 'ENG-412', title: 'Fix auth bug' },
-  { id: 'ENG-413', title: 'Add dark mode' },
-  { id: 'ENG-414', title: 'Improve CI logs' }
+const el = (id) => document.getElementById(id);
+
+const ticketListEl = el('ticket-list');
+const ticketCountEl = el('ticket-count');
+const queueEmptyEl = el('queue-empty');
+const terminalEl = el('terminal');
+const terminalTitleEl = el('terminal-title');
+const terminalLabelEl = el('terminal-label');
+const stateBadgeEl = el('state-badge');
+const agentSelect = el('agent-select');
+const restoreBtn = el('restore-btn');
+const runBtn = el('run-btn');
+const doneBtn = el('done-btn');
+const providerPill = el('provider-pill');
+const detailEl = el('ticket-detail');
+
+const MOCK_TICKETS = [
+  { id: 'ENG-412', title: 'Fix OAuth callback failure', status: 'to_do', provider: 'localmarkdown' },
+  { id: 'ENG-413', title: 'Add dark mode', status: 'in_progress', provider: 'localmarkdown' },
+  { id: 'ENG-414', title: 'Improve CI logs', status: 'in_review', provider: 'localmarkdown' }
 ];
 
-const ticketList = document.getElementById('ticket-list');
-const terminal = document.getElementById('terminal');
-const badges = document.getElementById('badges');
-const agentSelect = document.getElementById('agent-select');
-const restoreBtn = document.getElementById('restore-btn');
-
-let selectedTicket = null;
+let tickets = [];
+let selectedId = null;
 let selectedSessionId = null;
-
-// Current attention badge per session.
+let selectedDetail = null;
 const sessionStates = {};
 
-// Try to use Tauri IPC; otherwise fall back to mock data.
+const hasTauri = () => window.__TAURI__ && window.__TAURI__.invoke;
+const invoke = (cmd, args) => window.__TAURI__.invoke(cmd, args);
+
+// ---------------------------------------------------------------- data
+
 async function loadTickets() {
-  if (window.__TAURI__ && window.__TAURI__.invoke) {
+  if (hasTauri()) {
     try {
-      const t = await window.__TAURI__.invoke('fetch_tickets');
-      if (Array.isArray(t)) { tickets.length = 0; tickets.push(...t); }
+      const t = await invoke('fetch_tickets');
+      if (Array.isArray(t) && t.length) tickets = t;
+      else tickets = MOCK_TICKETS;
     } catch (e) {
       console.warn('fetch_tickets failed, using mock', e);
+      tickets = MOCK_TICKETS;
     }
+  } else {
+    tickets = MOCK_TICKETS;
   }
   renderTickets();
 }
 
 async function restoreSessions() {
-  if (window.__TAURI__ && window.__TAURI__.invoke) {
-    try {
-      const db_path = './holdpoint.db';
-      const sessions = await window.__TAURI__.invoke('restore_sessions', { db_path });
-      console.log('restored sessions:', sessions);
-      // TODO: populate UI with session cards, etc.
-    } catch (e) {
-      console.warn('restore_sessions failed, db may not exist yet', e);
+  if (!hasTauri()) return;
+  try {
+    const sessions = await invoke('restore_sessions', { db_path: './holdpoint.db' });
+    if (Array.isArray(sessions) && sessions.length) {
+      sessions.forEach((s) => { if (s.session_id) sessionStates[s.session_id] = s.state; });
+      terminalLog(`restored ${sessions.length} session(s)`);
     }
+  } catch (e) {
+    console.warn('restore_sessions failed', e);
   }
+}
+
+// ---------------------------------------------------------------- render
+
+function statusChip(status) {
+  const s = (status || 'to_do').toLowerCase();
+  const label = s.replace(/_/g, ' ');
+  return `<span class="chip ${s}">${label}</span>`;
 }
 
 function renderTickets() {
-  ticketList.innerHTML = tickets.map(t => `<li>${t.id}: ${t.title}</li>`).join('');
+  ticketCountEl.textContent = String(tickets.length);
+  queueEmptyEl.hidden = tickets.length > 0;
+  if (tickets.length && tickets[0].provider) {
+    providerPill.textContent = tickets[0].provider;
+  }
+
+  ticketListEl.innerHTML = tickets.map((t) => `
+    <li class="ticket-card ${t.id === selectedId ? 'selected' : ''}" data-id="${t.id}">
+      <div class="ticket-top">
+        <span class="ticket-id">${t.id}</span>
+        ${statusChip(t.status)}
+      </div>
+      <p class="title">${escapeHtml(t.title)}</p>
+    </li>
+  `).join('');
+
+  ticketListEl.querySelectorAll('.ticket-card').forEach((li) => {
+    li.addEventListener('click', () => selectTicket(li.dataset.id));
+  });
 }
 
-// Spawn an agent session for a ticket via the spawn_agent command.
-async function spawnAgent(ticket) {
-  if (!window.__TAURI__ || !window.__TAURI__.invoke) return;
+function renderState(state) {
+  const map = {
+    needs_approval: ['needs-approval', 'Needs Approval'],
+    running: ['running', 'Running'],
+    idle: ['idle', 'Idle']
+  };
+  const [cls, label] = map[state] || ['idle', 'Idle'];
+  stateBadgeEl.className = `badge ${cls}`;
+  stateBadgeEl.textContent = label;
+}
+
+function renderDetail(detail) {
+  if (!detail) {
+    detailEl.innerHTML = `<p class="muted">Select a ticket to see its details.</p>`;
+    return;
+  }
+  const t = detail.ticket || detail;
+  const desc = detail.description || 'No description.';
+  detailEl.innerHTML = `
+    <div class="detail-row">
+      <span class="detail-id">${t.id}</span>
+      ${statusChip(t.status)}
+    </div>
+    <h3 class="detail-title">${escapeHtml(t.title)}</h3>
+    ${t.url ? `<div class="detail-meta">${escapeHtml(t.url)}</div>` : ''}
+    <div class="detail-desc">${escapeHtml(desc)}</div>
+  `;
+}
+
+// ---------------------------------------------------------------- terminal
+
+function terminalLog(line) {
+  const current = terminalEl.textContent || '';
+  terminalEl.textContent = current + (current && !current.endsWith('\n') ? '\n' : '') + line;
+  terminalEl.scrollTop = terminalEl.scrollHeight;
+}
+
+function terminalClear(header) {
+  terminalEl.textContent = header;
+}
+
+// ---------------------------------------------------------------- actions
+
+async function selectTicket(id) {
+  selectedId = id;
+  selectedSessionId = null;
+  selectedDetail = null;
+
+  const t = tickets.find((x) => x.id === id);
+  renderTickets();
+  terminalTitleEl.textContent = `Terminal · ${id}`;
+  terminalLabelEl.textContent = 'starting…';
+  doneBtn.disabled = false;
+  runBtn.disabled = false;
+
+  detailEl.innerHTML = `<p class="muted">Loading ${id}…</p>`;
+  if (hasTauri()) {
+    try {
+      selectedDetail = await invoke('get_ticket_detail', { id });
+    } catch (e) {
+      console.warn('get_ticket_detail failed', e);
+    }
+  }
+  renderDetail(selectedDetail || t);
+
+  terminalClear(`› ${id} selected\n› spawning agent (${agentSelect.value})…\n`);
+  await spawnAgent(id, t ? t.title : id);
+}
+
+async function spawnAgent(id, title) {
   const agent = agentSelect.value || 'claude';
+  if (!hasTauri()) {
+    terminalLog('› not running in Tauri; skipping spawn');
+    return;
+  }
   try {
-    const res = await window.__TAURI__.invoke('spawn_agent', {
-      ticket_id: ticket.id,
-      ticket_title: ticket.title,
-      agent: agent
+    const res = await invoke('spawn_agent', {
+      ticket_id: id,
+      ticket_title: title,
+      agent
     });
     selectedSessionId = res.session_id;
     sessionStates[res.session_id] = res.state;
-    renderBadges();
-    return res;
+    terminalLabelEl.textContent = `session ${res.session_id} · ${agent}`;
+    renderState(res.state);
+    terminalLog(`› session ${res.session_id} ready (state: ${res.state})`);
+    await streamChunks(res.session_id, agent);
   } catch (e) {
     console.warn('spawn_agent failed', e);
+    terminalLog(`✗ spawn failed: ${e}`);
   }
 }
 
-// Stream PTY output chunks for a session via stream_pty_output.
-async function streamPTYChunks(id, agent) {
-  if (!window.__TAURI__ || !window.__TAURI__.invoke) return;
+async function streamChunks(sessionId, agent) {
   const chunks = [
-    `> task ${id} starting\n`,
-    `> running agent for ${id}\n`,
-    `> [output] agent working on ${id}\n`,
-    `> [output] more detail about ${id}\n`,
+    `> task ${sessionId} starting\n`,
+    `> running agent for ${sessionId}\n`,
+    `> [output] agent working on ${sessionId}\n`,
+    `> [output] more detail about ${sessionId}\n`,
     `> [output] agent ready\n`,
-    `> task ${id} complete\n`
+    `> task ${sessionId} complete\n`
   ];
   for (const chunk of chunks) {
     try {
-      const state = await window.__TAURI__.invoke('stream_pty_output', {
-        session_id: id,
-        chunk: chunk,
-        agent: agent || 'claude'
+      const state = await invoke('stream_pty_output', {
+        session_id: sessionId,
+        chunk,
+        agent
       });
-      // Update badge from the returned state string
-      if (state && state.state) {
-        sessionStates[id] = state.state;
-        renderBadges();
-      }
+      terminalLog(chunk.trimEnd());
+      sessionStates[sessionId] = state;
+      renderState(state);
+      await sleep(220);
     } catch (e) {
       console.warn('stream_pty_output failed', e);
     }
   }
 }
 
-function stateBadgeText(state) {
-  switch (state) {
-    case 'needs_approval': return 'Needs Approval';
-    case 'running': return 'Running';
-    case 'idle': return 'Idle';
-    default: return 'Idle';
+async function markDone() {
+  if (!selectedId) return;
+  if (!hasTauri()) {
+    terminalLog('› not running in Tauri; cannot transition');
+    return;
+  }
+  try {
+    await invoke('transition_ticket', { id: selectedId, status: 'done' });
+    terminalLog(`› transitioned ${selectedId} → done`);
+    const t = tickets.find((x) => x.id === selectedId);
+    if (t) t.status = 'done';
+    renderTickets();
+  } catch (e) {
+    console.warn('transition_ticket failed', e);
+    terminalLog(`✗ transition failed: ${e}`);
   }
 }
 
-function renderBadges() {
-  let text = 'Idle';
-  if (selectedSessionId && sessionStates[selectedSessionId]) {
-    text = stateBadgeText(sessionStates[selectedSessionId]);
-  }
-  if (text === 'Needs Approval') {
-    badges.innerHTML = `<span class="badge needs-approval">Needs Approval</span>`;
-  } else if (text === 'Running') {
-    badges.innerHTML = `<span class="badge running">Running</span>`;
-  } else {
-    badges.innerHTML = `<span class="badge idle">Idle</span>`;
-  }
+// ---------------------------------------------------------------- helpers
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-async function selectTicket(id) {
-  selectedTicket = id;
-  const ticket = tickets.find(t => t.id === id);
-  if (window.Terminal && selectedTicket) {
-    terminal.textContent = `> running agent for ${selectedTicket}\n> task started\n> needs approval\n`;
-  }
-  const items = ticketList.querySelectorAll('li');
-  for (const li of items) {
-    li.classList.toggle('selected', li.textContent.startsWith(id + ':'));
-  }
-  // Spawn an agent session for the ticket and stream PTY output chunks.
-  if (ticket) {
-    await spawnAgent(ticket);
-    const agent = agentSelect.value || 'claude';
-    await streamPTYChunks(selectedSessionId || id, agent);
-  }
-}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// Agent selector: just log for now.
-agentSelect.addEventListener('change', e => {
-  console.log('agent changed to', e.target.value);
+// ---------------------------------------------------------------- wiring
+
+agentSelect.addEventListener('change', (e) => {
+  terminalLog(`› agent set to ${e.target.value}`);
 });
 
-// Restore Sessions button handler.
 restoreBtn.addEventListener('click', restoreSessions);
+runBtn.addEventListener('click', () => {
+  if (selectedId) {
+    const t = tickets.find((x) => x.id === selectedId);
+    terminalClear(`› re-running agent for ${selectedId}…\n`);
+    spawnAgent(selectedId, t ? t.title : selectedId);
+  }
+});
+doneBtn.addEventListener('click', markDone);
 
-// Initialize xterm if loaded (from CDN).
-if (window.Terminal) {
-  const term = new window.Terminal({ screenElement: document.getElementById('terminal') });
-  term.open();
-  // Fallback: hide the original div and let xterm take over its container.
-  const orig = document.getElementById('terminal');
-  orig.style.display = 'none';
-}
+// ---------------------------------------------------------------- init
 
+renderState('idle');
 loadTickets();
 restoreSessions();

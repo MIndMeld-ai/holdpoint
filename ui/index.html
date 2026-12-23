@@ -1,39 +1,81 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>HoldPoint</title>
   <link rel="stylesheet" href="style.css" />
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xterm/5.3.0/xterm.min.js" integrity="sha512-0QEXVRoaI/5nCRwR8cfwdU6nTqrCHyFk5WxXlDms8acdI6bbVtnGuS319uuJLjWc+C8vBZwT4fPvyNGfZ6X9NA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body>
-  <header>
-    <h1>HoldPoint</h1>
-    <div class="agent-selector">
-      <label for="agent-select">Agent:</label>
-      <select id="agent-select">
-        <option value="claude">Claude Code</option>
-        <option value="codex">Codex CLI</option>
-        <option value="opencode">OpenCode</option>
-      </select>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <div class="brand-text">
+        <h1>HoldPoint</h1>
+        <p>agent workspace</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="pill" id="provider-pill" title="Active ticket provider">local</span>
+      <label class="agent-picker">
+        <span>Agent</span>
+        <select id="agent-select">
+          <option value="claude">Claude Code</option>
+          <option value="codex">Codex CLI</option>
+          <option value="opencode">OpenCode</option>
+        </select>
+      </label>
+      <button id="restore-btn" class="btn ghost" title="Restore persisted sessions">Restore</button>
     </div>
   </header>
 
-  <div class="main">
-    <!-- Left pane: ticket queue -->
-    <section class="left">
-      <h2>Tickets</h2>
-      <ul id="ticket-list"></ul>
+  <main class="workspace">
+    <!-- Left: ticket queue -->
+    <aside class="pane queue">
+      <div class="pane-header">
+        <h2>Queue</h2>
+        <span class="count" id="ticket-count">0</span>
+      </div>
+      <ul id="ticket-list" class="ticket-list"></ul>
+      <div class="empty-state" id="queue-empty" hidden>
+        <p>No tickets found.</p>
+        <p class="muted">Add markdown tickets to <code>tickets/</code> or point <code>[provider]</code> at Jira / GitHub / Linear.</p>
+      </div>
+    </aside>
+
+    <!-- Center: terminal -->
+    <section class="pane terminal-pane">
+      <div class="pane-header">
+        <h2 id="terminal-title">Terminal</h2>
+        <button id="run-btn" class="btn primary" disabled>Run agent</button>
+      </div>
+      <div class="terminal-window">
+        <div class="terminal-titlebar">
+          <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+          <span class="terminal-label" id="terminal-label">no session</span>
+        </div>
+        <pre id="terminal" class="terminal-body">Select a ticket to spawn an agent session.
+
+› waiting for input…</pre>
+      </div>
+      <div class="terminal-footer">
+        <span class="badge idle" id="state-badge">Idle</span>
+      </div>
     </section>
 
-    <!-- Right pane: terminal view + attention badges -->
-    <section class="right">
-      <h2>Terminal</h2>
-      <div id="terminal" style="height: 100%; border: 1px solid #555;"></div>
-      <div id="badges"></div>
-    </section>
-  </div>
+    <!-- Right: ticket details -->
+    <aside class="pane details">
+      <div class="pane-header">
+        <h2>Details</h2>
+      </div>
+      <div class="detail-body" id="ticket-detail">
+        <p class="muted">Select a ticket to see its details.</p>
+      </div>
+      <div class="detail-actions">
+        <button id="done-btn" class="btn" disabled>Mark done</button>
+      </div>
+    </aside>
+  </main>
 
   <script src="app.js"></script>
 </body>

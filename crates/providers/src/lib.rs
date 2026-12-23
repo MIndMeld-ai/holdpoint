@@ -896,20 +896,32 @@ impl holdpoint_core::TicketProvider for LinearProvider {
 /// Reads the `[provider]` section and returns the appropriate provider
 /// instance (or a default LocalMarkdownProvider when unconfigured).
 pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_core::TicketProvider>> {
-    // Default: LocalMarkdownProvider
-    let tickets_dir = match std::env::var("HOLDPOINT_TICKETS_DIR") {
-        Ok(v) => v,
-        Err(_) => ".".to_string(),
-    };
-
+    // Resolve the tickets dir: env override > config [provider].tickets_dir > repo_root.
     let config_path = repo_root.join(".holdpoint.toml");
+    let mut tickets_dir = env::var("HOLDPOINT_TICKETS_DIR").ok();
+
     if !config_path.exists() {
-        return Ok(Box::new(LocalMarkdownProvider::new(tickets_dir)));
+        let dir = tickets_dir.unwrap_or_else(|| repo_root.display().to_string());
+        return Ok(Box::new(LocalMarkdownProvider::new(dir)));
     }
 
     let raw = std::fs::read_to_string(&config_path)
         .context("failed reading .holdpoint.toml")?;
     let v: toml::Value = raw.parse().context("invalid TOML in .holdpoint.toml")?;
+
+    if tickets_dir.is_none() {
+        tickets_dir = v
+            .get("provider")
+            .and_then(|p| p.get("tickets_dir"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+    }
+    let local_dir = match tickets_dir {
+        Some(dir) if std::path::Path::new(&dir).is_absolute() => dir,
+        Some(dir) => repo_root.join(dir).display().to_string(),
+        None => repo_root.display().to_string(),
+    };
+
     let provider_type = v
         .get("provider")
         .and_then(|p| p.get("type"))
@@ -948,6 +960,6 @@ pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_
         "linear" => {
             Ok(Box::new(LinearProvider::new()?))
         }
-        _ => Ok(Box::new(LocalMarkdownProvider::new(tickets_dir))),
+        _ => Ok(Box::new(LocalMarkdownProvider::new(local_dir))),
     }
 }
