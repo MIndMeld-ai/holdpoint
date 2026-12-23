@@ -3,6 +3,8 @@
 base_branch = "main"
 worktree_dir = "../.holdpoint-worktrees"
 branch_template = "feat/{{ticket_key}}-{{slug}}"
+# Local repo clones available to tickets / agents (relative to this repo root)
+repos = ["."]
 
 [provider]
 # Supported: "local", "github", "jira", "linear"

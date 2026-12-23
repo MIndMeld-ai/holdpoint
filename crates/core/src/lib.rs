@@ -20,6 +20,9 @@ pub struct Ticket {
     pub provider: ProviderKind,
     /// Optional URL linking to the ticket in its web UI
     pub url: Option<String>,
+    /// Local repo paths (names relative to the workspace root) the agent should work in.
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 impl Default for Ticket {
@@ -30,6 +33,7 @@ impl Default for Ticket {
             status: TicketStatus::ToDo,
             provider: ProviderKind::LocalMarkdown,
             url: None,
+            repos: Vec::new(),
         }
     }
 }

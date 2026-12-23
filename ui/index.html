@@ -58,6 +58,7 @@
           <div class="ticket-head">
             <h2 id="ticket-title">Select a ticket</h2>
             <div id="ticket-path" class="ticket-path">—</div>
+            <div id="repo-chips" class="repo-row"></div>
           </div>
           <div class="main-actions">
             <button class="btn ghost" id="diff-btn">Diff</button>
@@ -75,6 +76,19 @@
           <input id="agent-input" type="text" placeholder="Send to agent…" autocomplete="off" />
         </div>
       </main>
+    </div>
+  </div>
+  <!-- New ticket modal -->
+  <div class="modal-backdrop" id="new-ticket-modal" hidden>
+    <div class="modal">
+      <h3>New ticket</h3>
+      <input id="new-ticket-title" class="field" placeholder="Title" autocomplete="off" />
+      <textarea id="new-ticket-desc" class="field" rows="4" placeholder="Description"></textarea>
+      <div class="modal-repos" id="new-ticket-repos"></div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="new-ticket-cancel">Cancel</button>
+        <button class="btn amber" id="new-ticket-create">Create</button>
+      </div>
     </div>
   </div>
 

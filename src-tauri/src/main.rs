@@ -33,6 +33,9 @@ fn main() {
             stream_pty_output,
             get_session_states,
             transition_ticket,
+            list_repos,
+            create_ticket,
+            set_ticket_repos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -98,6 +101,7 @@ async fn spawn_agent(
     ticket_id: String,
     ticket_title: String,
     agent: String,
+    repos: Vec<String>,
 ) -> Result<serde_json::Value, String> {
     let ticket = Ticket {
         id: ticket_id,
@@ -105,6 +109,7 @@ async fn spawn_agent(
         status: TicketStatus::ToDo,
         provider: ProviderKind::LocalMarkdown,
         url: None,
+        repos,
     };
     let runner = runner_for(&agent);
     let mut pty = state.pty.lock().map_err(|e| e.to_string())?;
@@ -164,6 +169,43 @@ async fn get_session_states(
 async fn transition_ticket(id: String, status: String) -> Result<(), String> {
     let provider = resolve_provider(&repo_root());
     TicketProvider::transition_status(&provider, &id, &status).map_err(|e| e.to_string())
+}
+
+/// List local repos available for ticket assignment.
+/// Read from `.holdpoint.toml` `[workspace].repos`.
+#[tauri::command]
+async fn list_repos() -> Result<Vec<String>, String> {
+    let cfg_path = repo_root().join(".holdpoint.toml");
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(r) => r,
+        Err(_) => return Ok(vec![]),
+    };
+    let v: toml::Value = raw.parse::<toml::Value>().map_err(|e| e.to_string())?;
+    let repos = v
+        .get("workspace")
+        .and_then(|w| w.get("repos"))
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    Ok(repos)
+}
+
+/// Create a new local markdown ticket.
+#[tauri::command]
+async fn create_ticket(
+    title: String,
+    description: String,
+    repos: Vec<String>,
+) -> Result<Ticket, String> {
+    let dir = providers::resolve_tickets_dir(&repo_root());
+    providers::create_local_ticket(&dir, &title, &description, &repos).map_err(|e| e.to_string())
+}
+
+/// Assign repos to a local markdown ticket by updating its `repos:` metadata line.
+#[tauri::command]
+async fn set_ticket_repos(id: String, repos: Vec<String>) -> Result<(), String> {
+    let dir = providers::resolve_tickets_dir(&repo_root());
+    providers::set_local_ticket_repos(&dir, &id, &repos).map_err(|e| e.to_string())
 }
 
 /// Restore persisted sessions from SQLite.

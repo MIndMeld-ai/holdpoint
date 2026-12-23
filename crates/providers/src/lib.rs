@@ -74,12 +74,14 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
                     t.trim().to_string()
                 })
                 .unwrap_or_else(|| stem.to_string());
+            let repos = parse_repos(&content);
             tickets.push(Ticket {
                 id: stem.to_string(),
                 title,
                 status: TicketStatus::ToDo,
                 provider: ProviderKind::LocalMarkdown,
                 url: None,
+                repos,
             });
         }
         Ok(tickets)
@@ -97,10 +99,14 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
             let t = t.strip_prefix("# ").unwrap_or(t);
             t.trim().to_string()
         }).unwrap_or_else(|| id.to_string());
+        let repos = parse_repos(&content);
         let mut description = String::new();
         let mut comments = Vec::new();
         for line in lines {
             let trimmed = line.trim();
+            if trimmed.starts_with("repos:") {
+                continue;
+            }
             if trimmed.starts_with("Comment") || trimmed.starts_with("- ") {
                 comments.push(TicketComment {
                     author: String::new(),
@@ -119,6 +125,7 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
                 status: TicketStatus::ToDo,
                 provider: ProviderKind::LocalMarkdown,
                 url: None,
+                repos,
             },
             description,
             comments,
@@ -128,6 +135,126 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
     fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
         bail!("transition_status is not supported by LocalMarkdownProvider");
     }
+}
+
+/// Parse the optional `repos:` metadata line from a markdown ticket file.
+/// Format: `repos: repo-a, repo-b`
+pub fn parse_repos(content: &str) -> Vec<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("repos:") {
+            return rest
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Resolve the local tickets directory for a repo root (env > config > repo_root).
+pub fn resolve_tickets_dir(repo_root: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(dir) = env::var("HOLDPOINT_TICKETS_DIR") {
+        let p = std::path::PathBuf::from(dir);
+        return if p.is_absolute() { p } else { repo_root.join(p) };
+    }
+    let config_path = repo_root.join(".holdpoint.toml");
+    if let Ok(raw) = std::fs::read_to_string(&config_path) {
+        if let Ok(v) = raw.parse::<toml::Value>() {
+            if let Some(dir) = v
+                .get("provider")
+                .and_then(|p| p.get("tickets_dir"))
+                .and_then(|s| s.as_str())
+            {
+                let p = std::path::PathBuf::from(dir);
+                return if p.is_absolute() { p } else { repo_root.join(p) };
+            }
+        }
+    }
+    repo_root.to_path_buf()
+}
+
+/// Create a new local markdown ticket file and return the created ticket.
+pub fn create_local_ticket(
+    tickets_dir: &std::path::Path,
+    title: &str,
+    description: &str,
+    repos: &[String],
+) -> Result<Ticket> {
+    std::fs::create_dir_all(tickets_dir)
+        .with_context(|| format!("failed to create tickets dir {}", tickets_dir.display()))?;
+    let id = next_local_id(tickets_dir)?;
+    let mut content = format!("# {}\n\n", title.trim());
+    if !repos.is_empty() {
+        content.push_str(&format!("repos: {}\n\n", repos.join(", ")));
+    }
+    content.push_str(description.trim());
+    content.push('\n');
+    let path = tickets_dir.join(format!("{}.md", id));
+    std::fs::write(&path, content)
+        .with_context(|| format!("failed to write ticket {}", path.display()))?;
+    Ok(Ticket {
+        id,
+        title: title.trim().to_string(),
+        status: TicketStatus::ToDo,
+        provider: ProviderKind::LocalMarkdown,
+        url: None,
+        repos: repos.to_vec(),
+    })
+}
+
+/// Generate the next `LOCAL-###` id based on existing ticket files.
+fn next_local_id(tickets_dir: &std::path::Path) -> Result<String> {
+    let mut max = 0u32;
+    if let Ok(entries) = std::fs::read_dir(tickets_dir) {
+        for entry in entries.flatten() {
+            let stem = entry.path().file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            if let Some(rest) = stem.strip_prefix("LOCAL-") {
+                if let Ok(n) = rest.parse::<u32>() {
+                    max = max.max(n);
+                }
+            }
+        }
+    }
+    Ok(format!("LOCAL-{:03}", max + 1))
+}
+
+/// Update the `repos:` metadata line on a local markdown ticket.
+pub fn set_local_ticket_repos(
+    tickets_dir: &std::path::Path,
+    id: &str,
+    repos: &[String],
+) -> Result<()> {
+    let path = tickets_dir.join(format!("{}.md", id));
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed reading ticket {}", path.display()))?;
+    let mut out: Vec<String> = Vec::new();
+    let mut inserted = false;
+    for line in content.lines() {
+        if line.trim().starts_with("repos:") {
+            if !inserted {
+                if !repos.is_empty() {
+                    out.push(format!("repos: {}", repos.join(", ")));
+                }
+                inserted = true;
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        // insert after the title line if no repos line existed
+        if !inserted && line.trim_start().starts_with('#') && !repos.is_empty() {
+            out.push(String::new());
+            out.push(format!("repos: {}", repos.join(", ")));
+            inserted = true;
+        }
+    }
+    if !inserted && !repos.is_empty() {
+        out.insert(0, format!("repos: {}", repos.join(", ")));
+    }
+    std::fs::write(&path, out.join("\n") + "\n")
+        .with_context(|| format!("failed writing ticket {}", path.display()))?;
+    Ok(())
 }
 
 // ===========================================================================
@@ -232,6 +359,7 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
                 },
                 provider: ProviderKind::Github,
                 url: issue.html_url,
+                repos: Vec::new(),
             });
         }
         Ok(tickets)
@@ -269,6 +397,7 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
                 },
                 provider: ProviderKind::Github,
                 url: issue.html_url,
+                repos: Vec::new(),
             },
             description,
             comments,
@@ -424,6 +553,7 @@ impl holdpoint_core::TicketProvider for JiraProvider {
                 },
                 provider: ProviderKind::Jira,
                 url: Some(url_value),
+                repos: Vec::new(),
             });
         }
         Ok(tickets)
@@ -475,6 +605,7 @@ impl holdpoint_core::TicketProvider for JiraProvider {
                 },
                 provider: ProviderKind::Jira,
                 url: Some(url_value.clone()),
+                repos: Vec::new(),
             },
             description,
             comments,
@@ -648,6 +779,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
                 },
                 provider: ProviderKind::Linear,
                 url: Some(issue.url),
+                repos: Vec::new(),
             });
         }
         Ok(tickets)
@@ -710,6 +842,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
                 },
                 provider: ProviderKind::Linear,
                 url: Some(issue.url),
+                repos: Vec::new(),
             },
             description,
             comments,

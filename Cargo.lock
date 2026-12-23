@@ -1340,6 +1340,7 @@ dependencies = [
  "storage",
  "tauri",
  "tauri-build",
+ "toml 0.8.23",
  "worktree",
 ]
 

@@ -13,6 +13,14 @@ const ticketTitleEl = el('ticket-title');
 const ticketPathEl = el('ticket-path');
 const agentInputEl = el('agent-input');
 const filterTabsEl = el('filter-tabs');
+const repoChipsEl = el('repo-chips');
+const addTicketBtn = el('add-ticket-btn');
+const newTicketModal = el('new-ticket-modal');
+const newTicketTitle = el('new-ticket-title');
+const newTicketDesc = el('new-ticket-desc');
+const newTicketRepos = el('new-ticket-repos');
+
+let availableRepos = [];
 
 const MOCK_TICKETS = [
   { id: 'ENG-412', title: 'Fix auth token refresh race', status: 'in_progress', provider: 'localmarkdown' },
@@ -165,6 +173,92 @@ function termCursor() {
 
 // ---------------------------------------------------------------- actions
 
+async function loadRepos() {
+  if (hasTauri()) {
+    try {
+      const r = await invoke('list_repos');
+      availableRepos = Array.isArray(r) ? r : [];
+    } catch (e) {
+      console.warn('list_repos failed', e);
+      availableRepos = [];
+    }
+  } else {
+    availableRepos = ['.'];
+  }
+}
+
+function renderRepoChips(ticket) {
+  if (!availableRepos.length) { repoChipsEl.innerHTML = ''; return; }
+  const assigned = (ticket && ticket.repos) || [];
+  repoChipsEl.innerHTML = '<span class="repo-label">REPOS</span>' + availableRepos.map((r) => {
+    const on = assigned.includes(r);
+    return `<button class="repo-chip ${on ? 'on' : ''}" data-repo="${escapeHtml(r)}"><span class="tick">✓</span>${escapeHtml(r)}</button>`;
+  }).join('');
+  repoChipsEl.querySelectorAll('.repo-chip').forEach((btn) => {
+    btn.addEventListener('click', () => toggleRepo(ticket.id, btn.dataset.repo));
+  });
+}
+
+async function toggleRepo(ticketId, repo) {
+  const t = tickets.find((x) => x.id === ticketId);
+  if (!t) return;
+  let repos = t.repos ? [...t.repos] : [];
+  if (repos.includes(repo)) repos = repos.filter((r) => r !== repo);
+  else repos.push(repo);
+  t.repos = repos;
+  renderRepoChips(t);
+  if (hasTauri()) {
+    try {
+      await invoke('set_ticket_repos', { id: ticketId, repos });
+    } catch (e) {
+      console.warn('set_ticket_repos failed', e);
+    }
+  }
+}
+
+function openNewTicketModal() {
+  newTicketTitle.value = '';
+  newTicketDesc.value = '';
+  newTicketRepos.innerHTML = availableRepos.map((r) =>
+    `<label class="repo-chip on" data-repo="${escapeHtml(r)}"><span class="tick">✓</span>${escapeHtml(r)}</label>`
+  ).join('');
+  newTicketRepos.querySelectorAll('.repo-chip').forEach((chip) => {
+    chip.addEventListener('click', (e) => { e.preventDefault(); chip.classList.toggle('on'); });
+  });
+  newTicketModal.hidden = false;
+  newTicketTitle.focus();
+}
+
+function closeNewTicketModal() {
+  newTicketModal.hidden = true;
+}
+
+async function createNewTicket() {
+  const title = newTicketTitle.value.trim();
+  if (!title) return;
+  const desc = newTicketDesc.value.trim();
+  const repos = Array.from(newTicketRepos.querySelectorAll('.repo-chip.on')).map((c) => c.dataset.repo);
+
+  if (hasTauri()) {
+    try {
+      const created = await invoke('create_ticket', { title, description: desc, repos });
+      newTicketModal.hidden = true;
+      await loadTickets();
+      await selectTicket(created.id);
+      return;
+    } catch (e) {
+      console.warn('create_ticket failed', e);
+    }
+  }
+  // Fallback (non-Tauri)
+  newTicketModal.hidden = true;
+  const id = 'LOCAL-' + String(tickets.length + 1).padStart(3, '0');
+  tickets.unshift({ id, title, status: 'to_do', provider: 'localmarkdown', repos });
+  seedMeta();
+  renderTickets();
+  await selectTicket(id);
+}
+
 async function selectTicket(id) {
   selectedId = id;
   selectedSessionId = null;
@@ -176,6 +270,7 @@ async function selectTicket(id) {
 
   termReset();
   renderTickets();
+  renderRepoChips(t);
 
   await spawnAndStream(t);
 }
@@ -195,7 +290,8 @@ async function spawnAndStream(t) {
       const res = await invoke('spawn_agent', {
         ticket_id: t.id,
         ticket_title: t.title,
-        agent
+        agent,
+        repos: t.repos || []
       });
       selectedSessionId = res.session_id;
       sessionStates[res.session_id] = res.state;
@@ -341,10 +437,17 @@ el('approve-btn').addEventListener('click', approve);
 el('restart-btn').addEventListener('click', restartAgent);
 el('diff-btn').addEventListener('click', () => termLine('› diff viewer not wired yet', 'line-muted'));
 
+addTicketBtn.addEventListener('click', openNewTicketModal);
+el('new-ticket-cancel').addEventListener('click', closeNewTicketModal);
+el('new-ticket-create').addEventListener('click', createNewTicket);
+newTicketTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter') createNewTicket(); });
+newTicketModal.addEventListener('click', (e) => { if (e.target === newTicketModal) closeNewTicketModal(); });
+
 // ---------------------------------------------------------------- init
 
 (async () => {
   renderTickets();
+  await loadRepos();
   await loadTickets();
   await restoreSessions();
   if (tickets.length) {
