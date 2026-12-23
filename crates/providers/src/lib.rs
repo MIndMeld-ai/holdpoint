@@ -177,6 +177,7 @@ impl GitHubIssuesProvider {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct GitHubIssue {
     number: i64,
     title: String,
@@ -189,11 +190,13 @@ struct GitHubIssue {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct GitHubUser {
     login: String,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct GitHubLabel {
     name: String,
 }
@@ -272,8 +275,29 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
         }))
     }
 
-    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("transition_status is not yet supported by GitHubIssuesProvider");
+    fn transition_status(&self, id: &str, status: &str) -> Result<()> {
+        // Map HoldPoint status to GitHub issue state: closed/open.
+        let state = match status {
+            "done" | "closed" => "closed",
+            "todo" | "to do" | "in progress" | "in review" | "running" => "open",
+            other => bail!(
+                "GitHub issue state does not support status '{other}' — use 'done'/'closed' or 'open'"
+            ),
+        };
+
+        self.client
+            .patch(&self.issue_url(id))
+            .header("Authorization", format!("token {}", self.token))
+            .json(&serde_json::json!({ "state": state }))
+            .send()
+            .with_context(|| format!("failed to transition GitHub issue {id} to {state}"))?
+            .error_for_status()
+            .with_context(|| {
+                format!(
+                    "GitHub API returned error transitioning issue {id} to {state}"
+                )
+            })?;
+        Ok(())
     }
 }
 
@@ -326,18 +350,21 @@ impl JiraProvider {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraSearchResponse {
     issues: Vec<JiraIssue>,
     total: i64,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraIssue {
     key: String,
     fields: JiraIssueFields,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraIssueFields {
     summary: String,
     status: JiraStatus,
@@ -346,17 +373,20 @@ struct JiraIssueFields {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraStatus {
     name: String,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraContent {
     #[serde(default)]
     content: Option<Vec<JiraContentBlock>>,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct JiraContentBlock {
     #[serde(default)]
     text: Option<String>,
@@ -451,8 +481,38 @@ impl holdpoint_core::TicketProvider for JiraProvider {
         }))
     }
 
-    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("transition_status is not yet supported by JiraProvider");
+    fn transition_status(&self, id: &str, status: &str) -> Result<()> {
+        // Map HoldPoint status to a Jira status name.
+        let status_name = match status {
+            "done" | "completed" => "Done",
+            "closed" => "Closed",
+            "in progress" | "in_progress" | "running" => "In Progress",
+            "in review" | "in_review" => "In Review",
+            "to do" | "todo" | "open" => "To Do",
+            other => bail!(
+                "Jira status does not support '{other}' — use Jira standard status names (To Do, In Progress, In Review, Done, Closed)"
+            ),
+        };
+
+        let auth_header = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))
+        );
+        self.client
+            .patch(&self.issue_url(id))
+            .header("Authorization", auth_header)
+            .json(&serde_json::json!({
+                "fields": { "status": { "name": status_name } }
+            }))
+            .send()
+            .with_context(|| format!("failed to transition Jira issue {id} to {status_name}"))?
+            .error_for_status()
+            .with_context(|| {
+                format!(
+                    "Jira API returned error transitioning issue {id} to {status_name}"
+                )
+            })?;
+        Ok(())
     }
 }
 
@@ -488,32 +548,38 @@ impl LinearProvider {
 
 // GraphQL request/response types
 #[derive(Serialize)]
+#[allow(dead_code)]
 struct LinearGraphQLRequest {
     query: String,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearGraphQLResponse<T> {
     data: Option<T>,
     errors: Option<Vec<LinearGraphQLError>>,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearGraphQLError {
     message: String,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearIssuesData {
     issues: LinearIssueConnection,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearIssueConnection {
     nodes: Vec<LinearIssue>,
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearIssue {
     id: String,
     identifier: String,
@@ -525,6 +591,7 @@ struct LinearIssue {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct LinearState {
     name: String,
     #[serde(default)]
@@ -649,8 +716,165 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         }))
     }
 
-    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
-        bail!("transition_status is not yet supported by LinearProvider");
+    fn transition_status(&self, id: &str, status: &str) -> Result<()> {
+        // Map HoldPoint status to Linear state type/name.
+        let target_state_type = match status {
+            "done" | "completed" => "completed",
+            "closed" | "canceled" => "canceled",
+            "in progress" | "in_progress" | "running" | "started" => "started",
+            "to do" | "todo" | "open" | "backlog" => "unstarted",
+            other => bail!(
+                "Linear status does not support '{other}' — use: done/completed, closed/canceled, in progress/started, to do/backlog"
+            ),
+        };
+
+        // Step 1: Get the issue's internal ID and its project ID.
+        let query_issue = format!(
+            r#"{{
+                issue(idOrKey: "{id}") {{
+                    id
+                    project {{ id }}
+                    state {{ id name type }}
+                }}
+            }}"#
+        );
+
+        #[derive(Deserialize)]
+        struct IssueWithProject {
+            id: String,
+            project: LinearProject,
+            state: LinearState,
+        }
+
+        #[derive(Deserialize)]
+        struct LinearProject {
+            id: String,
+        }
+
+        let issue_response: LinearGraphQLResponse<IssueWithProject> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest {
+                query: query_issue,
+            })
+            .send()
+            .with_context(|| format!("failed to fetch Linear issue {id}"))?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+
+        if let Some(errors) = issue_response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+
+        let issue = issue_response.data.context("Linear issue not found")?;
+        let issue_internal_id = issue.id;
+
+        // Step 2: Query the project's workflow states to find the target state ID.
+        let query_states = format!(
+            r#"{{
+                project(id: "{}") {{
+                    workflowStates {{
+                        nodes {{ id name type }}
+                    }}
+                }}
+            }}"#,
+            issue.project.id
+        );
+
+        #[derive(Deserialize)]
+        struct WorkflowStatesData {
+            project: LinearWorkflowStates,
+        }
+
+        #[derive(Deserialize)]
+        struct LinearWorkflowStates {
+            workflowStates: LinearStatesConnection,
+        }
+
+        #[derive(Deserialize)]
+        struct LinearStatesConnection {
+            nodes: Vec<LinearWorkflowState>,
+        }
+
+        #[derive(Deserialize)]
+        struct LinearWorkflowState {
+            id: String,
+            name: String,
+            type_: String,
+        }
+
+        let states_response: LinearGraphQLResponse<WorkflowStatesData> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest {
+                query: query_states,
+            })
+            .send()
+            .with_context(|| format!("failed to query Linear workflow states"))?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+
+        if let Some(errors) = states_response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+
+        let project = states_response.data.context("Linear project not found")?;
+        let target_state_id = project.project.workflowStates.nodes
+            .iter()
+            .find(|s| s.type_ == target_state_type)
+            .map(|s| s.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("No Linear workflow state found for type '{target_state_type}'"))?;
+
+        // Step 3: Update the issue state via issueUpdate mutation.
+        let mutation = format!(
+            r#"{{
+                issueUpdate(id: "{}", input: {{ stateId: "{}" }}) {{
+                    issue {{ id identifier state {{ name type }} }}
+                }}
+            }}"#,
+            issue_internal_id, target_state_id
+        );
+
+        #[derive(Deserialize)]
+        struct UpdateIssueData {
+            issueUpdate: UpdatedIssue,
+        }
+
+        #[derive(Deserialize)]
+        struct UpdatedIssue {
+            issue: UpdatedIssueInner,
+        }
+
+        #[derive(Deserialize)]
+        struct UpdatedIssueInner {
+            id: String,
+            identifier: String,
+            state: LinearState,
+        }
+
+        let update_response: LinearGraphQLResponse<UpdateIssueData> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest { query: mutation })
+            .send()
+            .with_context(|| format!("failed to update Linear issue {id} state"))?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+
+        if let Some(errors) = update_response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+
+        Ok(())
     }
 }
 

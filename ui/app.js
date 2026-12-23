@@ -14,6 +14,10 @@ const agentSelect = document.getElementById('agent-select');
 const restoreBtn = document.getElementById('restore-btn');
 
 let selectedTicket = null;
+let selectedSessionId = null;
+
+// Current attention badge per session.
+const sessionStates = {};
 
 // Try to use Tauri IPC; otherwise fall back to mock data.
 async function loadTickets() {
@@ -45,8 +49,28 @@ function renderTickets() {
   ticketList.innerHTML = tickets.map(t => `<li>${t.id}: ${t.title}</li>`).join('');
 }
 
-async function streamPTYChunks(id) {
-  // Simulate streaming PTY output chunks to the backend via stream_pty_output
+// Spawn an agent session for a ticket via the spawn_agent command.
+async function spawnAgent(ticket) {
+  if (!window.__TAURI__ || !window.__TAURI__.invoke) return;
+  const agent = agentSelect.value || 'claude';
+  try {
+    const res = await window.__TAURI__.invoke('spawn_agent', {
+      ticket_id: ticket.id,
+      ticket_title: ticket.title,
+      agent: agent
+    });
+    selectedSessionId = res.session_id;
+    sessionStates[res.session_id] = res.state;
+    renderBadges();
+    return res;
+  } catch (e) {
+    console.warn('spawn_agent failed', e);
+  }
+}
+
+// Stream PTY output chunks for a session via stream_pty_output.
+async function streamPTYChunks(id, agent) {
+  if (!window.__TAURI__ || !window.__TAURI__.invoke) return;
   const chunks = [
     `> task ${id} starting\n`,
     `> running agent for ${id}\n`,
@@ -56,28 +80,62 @@ async function streamPTYChunks(id) {
     `> task ${id} complete\n`
   ];
   for (const chunk of chunks) {
-    if (window.__TAURI__ && window.__TAURI__.invoke) {
-      try {
-        await window.__TAURI__.invoke('stream_pty_output', { session_id: id, chunk });
-      } catch (e) {
-        console.warn('stream_pty_output failed', e);
+    try {
+      const state = await window.__TAURI__.invoke('stream_pty_output', {
+        session_id: id,
+        chunk: chunk,
+        agent: agent || 'claude'
+      });
+      // Update badge from the returned state string
+      if (state && state.state) {
+        sessionStates[id] = state.state;
+        renderBadges();
       }
+    } catch (e) {
+      console.warn('stream_pty_output failed', e);
     }
+  }
+}
+
+function stateBadgeText(state) {
+  switch (state) {
+    case 'needs_approval': return 'Needs Approval';
+    case 'running': return 'Running';
+    case 'idle': return 'Idle';
+    default: return 'Idle';
+  }
+}
+
+function renderBadges() {
+  let text = 'Idle';
+  if (selectedSessionId && sessionStates[selectedSessionId]) {
+    text = stateBadgeText(sessionStates[selectedSessionId]);
+  }
+  if (text === 'Needs Approval') {
+    badges.innerHTML = `<span class="badge needs-approval">Needs Approval</span>`;
+  } else if (text === 'Running') {
+    badges.innerHTML = `<span class="badge running">Running</span>`;
+  } else {
+    badges.innerHTML = `<span class="badge idle">Idle</span>`;
   }
 }
 
 async function selectTicket(id) {
   selectedTicket = id;
+  const ticket = tickets.find(t => t.id === id);
   if (window.Terminal && selectedTicket) {
     terminal.textContent = `> running agent for ${selectedTicket}\n> task started\n> needs approval\n`;
   }
-  badges.innerHTML = `<span class="badge needs-approval">Needs Approval</span>`;
   const items = ticketList.querySelectorAll('li');
   for (const li of items) {
     li.classList.toggle('selected', li.textContent.startsWith(id + ':'));
   }
-  // Stream PTY output chunks for this ticket
-  await streamPTYChunks(id);
+  // Spawn an agent session for the ticket and stream PTY output chunks.
+  if (ticket) {
+    await spawnAgent(ticket);
+    const agent = agentSelect.value || 'claude';
+    await streamPTYChunks(selectedSessionId || id, agent);
+  }
 }
 
 // Agent selector: just log for now.

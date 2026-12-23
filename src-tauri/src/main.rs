@@ -6,19 +6,32 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use holdpoint_core::{Ticket, TicketProvider, TicketDetail};
+use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Ticket, TicketProvider, TicketDetail, TicketStatus};
+use pty_manager::{ClaudeCodeRunner, CodexRunner, OpenCodeRunner, PtyManager};
 use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
 use storage::SessionStore;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Shared app state managed by Tauri.
+struct AppState {
+    pty: Mutex<PtyManager>,
+}
 
 fn main() {
     tauri::Builder::default()
+        .manage(AppState {
+            pty: Mutex::new(PtyManager::new()),
+        })
         .invoke_handler(tauri::generate_handler![
             fetch_tickets,
             get_ticket_detail,
             restore_sessions,
             render_branch,
+            spawn_agent,
+            stream_pty_output,
+            get_session_states,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -29,10 +42,21 @@ fn resolve_provider(repo_root: &Path) -> Box<dyn TicketProvider> {
     match create_provider(repo_root) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Warning: failed to create configured provider ({}), falling back to LocalMarkdownProvider: {}", e, std::backtrace::Backtrace::force_capture());
-            let _ = repo_root; // suppress unused
+            eprintln!(
+                "Warning: failed to create configured provider ({}), falling back to LocalMarkdownProvider",
+                e
+            );
             Box::new(LocalMarkdownProvider::new("."))
         }
+    }
+}
+
+/// Resolve the AgentRunner for a given agent name (from the UI agent selector).
+fn runner_for(agent: &str) -> Box<dyn AgentRunner> {
+    match agent {
+        "codex" => Box::new(CodexRunner),
+        "opencode" => Box::new(OpenCodeRunner),
+        _ => Box::new(ClaudeCodeRunner),
     }
 }
 
@@ -50,26 +74,92 @@ async fn get_ticket_detail(id: String) -> Result<Option<TicketDetail>, String> {
     TicketProvider::get_ticket_detail(&provider, &id).map_err(|e| e.to_string())
 }
 
-/// Restore persisted sessions from SQLite.
+/// Spawn an agent session for a ticket and register it in the PtyManager.
+///
+/// Returns the session info including its initial state.
 #[tauri::command]
-async fn stream_pty_output(_session_id: String, _chunk: String) -> Result<(), String> {
-    // Acknowledge receipt of PTY output chunk for session `_session_id`
-    Ok(())
+async fn spawn_agent(
+    state: tauri::State<'_, AppState>,
+    ticket_id: String,
+    ticket_title: String,
+    agent: String,
+) -> Result<serde_json::Value, String> {
+    let ticket = Ticket {
+        id: ticket_id,
+        title: ticket_title,
+        status: TicketStatus::ToDo,
+        provider: ProviderKind::LocalMarkdown,
+        url: None,
+    };
+    let runner = runner_for(&agent);
+    let mut pty = state.pty.lock().map_err(|e| e.to_string())?;
+    let session = pty
+        .spawn(runner.as_ref(), &ticket, Path::new("."))
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "session_id": session.session_id,
+        "ticket_id": session.ticket_id,
+        "state": session.state,
+    }))
 }
 
+/// Ingest a PTY output chunk for a session, update its state, and return
+/// the new `AgentState` (as a string) so the frontend can update badges live.
+#[tauri::command]
+async fn stream_pty_output(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    chunk: String,
+    agent: String,
+) -> Result<String, String> {
+    let runner = runner_for(&agent);
+    let new_state = {
+        let mut pty = state.pty.lock().map_err(|e| e.to_string())?;
+        pty.ingest_output(&session_id, runner.as_ref(), &chunk)
+    };
+    let state_name = match new_state {
+        AgentState::NeedsApproval => "needs_approval".to_string(),
+        AgentState::Running => "running".to_string(),
+        AgentState::Idle => "idle".to_string(),
+    };
+    Ok(state_name)
+}
+
+/// Get the current attention state of all live sessions.
+#[tauri::command]
+async fn get_session_states(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let pty = state.pty.lock().map_err(|e| e.to_string())?;
+    Ok(pty
+        .sessions()
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "session_id": s.session_id,
+                "ticket_id": s.ticket_id,
+                "state": s.state,
+            })
+        })
+        .collect())
+}
+
+/// Restore persisted sessions from SQLite.
 #[tauri::command]
 async fn restore_sessions(db_path: String) -> Result<Vec<serde_json::Value>, String> {
     let store = SessionStore::open(&db_path).map_err(|e| e.to_string())?;
     let sessions = store.list_sessions().map_err(|e| e.to_string())?;
     Ok(sessions
         .into_iter()
-        .map(|s| serde_json::json!({
-            "session_id": s.0,
-            "ticket_id": s.1,
-            "worktree_path": s.2,
-            "agent": s.3,
-            "state": s.4,
-        }))
+        .map(|s| {
+            serde_json::json!({
+                "session_id": s.0,
+                "ticket_id": s.1,
+                "worktree_path": s.2,
+                "agent": s.3,
+                "state": s.4,
+            })
+        })
         .collect())
 }
 
