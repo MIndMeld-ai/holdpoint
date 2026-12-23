@@ -7,75 +7,76 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark"></span>
-      <div class="brand-text">
-        <h1>HoldPoint</h1>
-        <p>agent workspace</p>
+  <div class="app">
+    <!-- Top bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="logo-mark">≋</span>
+        <span class="logo-name">Holdpoint</span>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <span class="pill" id="provider-pill" title="Active ticket provider">local</span>
-      <label class="agent-picker">
-        <span>Agent</span>
-        <select id="agent-select">
-          <option value="claude">Claude Code</option>
-          <option value="codex">Codex CLI</option>
-          <option value="opencode">OpenCode</option>
-        </select>
-      </label>
-      <button id="restore-btn" class="btn ghost" title="Restore persisted sessions">Restore</button>
-    </div>
-  </header>
+      <div class="topbar-right">
+        <span class="holding-pill" id="holding-pill">Holding <b id="holding-count">0</b></span>
+        <button class="btn settings-btn" id="settings-btn">Settings</button>
+      </div>
+    </header>
 
-  <main class="workspace">
-    <!-- Left: ticket queue -->
-    <aside class="pane queue">
-      <div class="pane-header">
-        <h2>Queue</h2>
-        <span class="count" id="ticket-count">0</span>
-      </div>
-      <ul id="ticket-list" class="ticket-list"></ul>
-      <div class="empty-state" id="queue-empty" hidden>
-        <p>No tickets found.</p>
-        <p class="muted">Add markdown tickets to <code>tickets/</code> or point <code>[provider]</code> at Jira / GitHub / Linear.</p>
-      </div>
-    </aside>
-
-    <!-- Center: terminal -->
-    <section class="pane terminal-pane">
-      <div class="pane-header">
-        <h2 id="terminal-title">Terminal</h2>
-        <button id="run-btn" class="btn primary" disabled>Run agent</button>
-      </div>
-      <div class="terminal-window">
-        <div class="terminal-titlebar">
-          <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
-          <span class="terminal-label" id="terminal-label">no session</span>
+    <div class="body">
+      <!-- Left sidebar: sprint + ticket queue -->
+      <aside class="sidebar">
+        <div class="sprint-section">
+          <div class="label">CURRENT SPRINT</div>
+          <button class="sprint-select" id="sprint-select">
+            <span>Sprint 24 · Auth rework</span>
+            <span class="chev">▾</span>
+          </button>
+          <div class="sprint-meta">
+            <span>Dec 15 – Dec 29</span>
+            <span id="done-count">0 of 0 done</span>
+          </div>
+          <div class="progress"><div class="progress-fill" id="progress-fill"></div></div>
         </div>
-        <pre id="terminal" class="terminal-body">Select a ticket to spawn an agent session.
 
-› waiting for input…</pre>
-      </div>
-      <div class="terminal-footer">
-        <span class="badge idle" id="state-badge">Idle</span>
-      </div>
-    </section>
+        <div class="toolbar">
+          <div class="filter-tabs" id="filter-tabs">
+            <button class="tab active" data-filter="all">All</button>
+            <button class="tab" data-filter="working">Working</button>
+            <button class="tab" data-filter="needs">Needs me</button>
+          </div>
+          <button class="btn amber small" id="add-ticket-btn">+ Add ticket</button>
+        </div>
 
-    <!-- Right: ticket details -->
-    <aside class="pane details">
-      <div class="pane-header">
-        <h2>Details</h2>
-      </div>
-      <div class="detail-body" id="ticket-detail">
-        <p class="muted">Select a ticket to see its details.</p>
-      </div>
-      <div class="detail-actions">
-        <button id="done-btn" class="btn" disabled>Mark done</button>
-      </div>
-    </aside>
-  </main>
+        <ul id="ticket-list" class="ticket-list"></ul>
+        <div class="empty-state" id="queue-empty" hidden>
+          <p>No tickets found.</p>
+          <p>Add markdown tickets to <code>tickets/</code>.</p>
+        </div>
+      </aside>
+
+      <!-- Main: ticket header + terminal + composer -->
+      <main class="main">
+        <div class="main-header">
+          <div class="ticket-head">
+            <h2 id="ticket-title">Select a ticket</h2>
+            <div id="ticket-path" class="ticket-path">—</div>
+          </div>
+          <div class="main-actions">
+            <button class="btn ghost" id="diff-btn">Diff</button>
+            <button class="btn ghost" id="restart-btn">Restart</button>
+            <button class="btn amber" id="approve-btn">Approve</button>
+          </div>
+        </div>
+
+        <div class="terminal-wrap">
+          <pre id="terminal" class="terminal"></pre>
+        </div>
+
+        <div class="composer">
+          <span class="prompt">›</span>
+          <input id="agent-input" type="text" placeholder="Send to agent…" autocomplete="off" />
+        </div>
+      </main>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

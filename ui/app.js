@@ -1,33 +1,34 @@
 // HoldPoint UI — wired to Tauri commands via window.__TAURI__.invoke.
-// Falls back to mock data when running outside Tauri (e.g. via file://).
+// Falls back to sample data when running outside Tauri (e.g. via file://).
 
 const el = (id) => document.getElementById(id);
 
 const ticketListEl = el('ticket-list');
-const ticketCountEl = el('ticket-count');
 const queueEmptyEl = el('queue-empty');
+const holdingCountEl = el('holding-count');
+const doneCountEl = el('done-count');
+const progressFillEl = el('progress-fill');
 const terminalEl = el('terminal');
-const terminalTitleEl = el('terminal-title');
-const terminalLabelEl = el('terminal-label');
-const stateBadgeEl = el('state-badge');
-const agentSelect = el('agent-select');
-const restoreBtn = el('restore-btn');
-const runBtn = el('run-btn');
-const doneBtn = el('done-btn');
-const providerPill = el('provider-pill');
-const detailEl = el('ticket-detail');
+const ticketTitleEl = el('ticket-title');
+const ticketPathEl = el('ticket-path');
+const agentInputEl = el('agent-input');
+const filterTabsEl = el('filter-tabs');
 
 const MOCK_TICKETS = [
-  { id: 'ENG-412', title: 'Fix OAuth callback failure', status: 'to_do', provider: 'localmarkdown' },
-  { id: 'ENG-413', title: 'Add dark mode', status: 'in_progress', provider: 'localmarkdown' },
-  { id: 'ENG-414', title: 'Improve CI logs', status: 'in_review', provider: 'localmarkdown' }
+  { id: 'ENG-412', title: 'Fix auth token refresh race', status: 'in_progress', provider: 'localmarkdown' },
+  { id: 'ENG-418', title: 'Add rate limit to login endpoint', status: 'in_progress', provider: 'localmarkdown' },
+  { id: 'ENG-421', title: 'Migrate session cookies to SameSite=Lax', status: 'to_do', provider: 'localmarkdown' },
+  { id: 'ENG-425', title: 'Passwordless email link expiry', status: 'in_progress', provider: 'localmarkdown' },
+  { id: 'ENG-430', title: 'Audit log for admin role changes', status: 'to_do', provider: 'localmarkdown' },
+  { id: 'ENG-433', title: 'Update OAuth provider docs', status: 'to_do', provider: 'localmarkdown' }
 ];
 
 let tickets = [];
 let selectedId = null;
 let selectedSessionId = null;
-let selectedDetail = null;
-const sessionStates = {};
+let currentFilter = 'all';
+const sessionStates = {}; // session_id -> state
+const ticketMeta = {};     // ticket_id -> { agent, state }
 
 const hasTauri = () => window.__TAURI__ && window.__TAURI__.invoke;
 const invoke = (cmd, args) => window.__TAURI__.invoke(cmd, args);
@@ -38,100 +39,128 @@ async function loadTickets() {
   if (hasTauri()) {
     try {
       const t = await invoke('fetch_tickets');
-      if (Array.isArray(t) && t.length) tickets = t;
-      else tickets = MOCK_TICKETS;
+      tickets = Array.isArray(t) && t.length ? t : MOCK_TICKETS;
     } catch (e) {
-      console.warn('fetch_tickets failed, using mock', e);
+      console.warn('fetch_tickets failed, using sample data', e);
       tickets = MOCK_TICKETS;
     }
   } else {
     tickets = MOCK_TICKETS;
   }
+  seedMeta();
   renderTickets();
+  renderSprint();
+}
+
+function seedMeta() {
+  const agents = ['claude', 'codex', 'opencode'];
+  tickets.forEach((t, i) => {
+    if (!ticketMeta[t.id]) {
+      ticketMeta[t.id] = {
+        agent: (t.provider === 'github' || t.provider === 'linear') ? agents[i % agents.length] : agents[i % agents.length],
+        state: 'idle'
+      };
+    }
+  });
 }
 
 async function restoreSessions() {
   if (!hasTauri()) return;
   try {
     const sessions = await invoke('restore_sessions', { db_path: './holdpoint.db' });
-    if (Array.isArray(sessions) && sessions.length) {
-      sessions.forEach((s) => { if (s.session_id) sessionStates[s.session_id] = s.state; });
-      terminalLog(`restored ${sessions.length} session(s)`);
+    if (Array.isArray(sessions)) {
+      sessions.forEach((s) => {
+        if (s.session_id) sessionStates[s.session_id] = s.state;
+      });
     }
   } catch (e) {
     console.warn('restore_sessions failed', e);
   }
 }
 
+// ---------------------------------------------------------------- state display
+
+function stateDisplay(state) {
+  switch (state) {
+    case 'needs_approval': return { cls: 'amber', label: 'Needs you' };
+    case 'running': return { cls: 'blue', label: 'Working' };
+    default: return { cls: 'gray', label: 'Idle' };
+  }
+}
+
+function holdingCount() {
+  return Object.values(ticketMeta).filter((m) => m.state === 'needs_approval').length;
+}
+
 // ---------------------------------------------------------------- render
 
-function statusChip(status) {
-  const s = (status || 'to_do').toLowerCase();
-  const label = s.replace(/_/g, ' ');
-  return `<span class="chip ${s}">${label}</span>`;
+function renderSprint() {
+  const total = tickets.length;
+  const done = tickets.filter((t) => (t.status || '').toLowerCase() === 'done').length;
+  doneCountEl.textContent = `${done} of ${total} done`;
+  progressFillEl.style.width = total ? `${Math.round((done / total) * 100)}%` : '0%';
 }
 
 function renderTickets() {
-  ticketCountEl.textContent = String(tickets.length);
-  queueEmptyEl.hidden = tickets.length > 0;
-  if (tickets.length && tickets[0].provider) {
-    providerPill.textContent = tickets[0].provider;
-  }
-
-  ticketListEl.innerHTML = tickets.map((t) => `
-    <li class="ticket-card ${t.id === selectedId ? 'selected' : ''}" data-id="${t.id}">
-      <div class="ticket-top">
-        <span class="ticket-id">${t.id}</span>
-        ${statusChip(t.status)}
-      </div>
-      <p class="title">${escapeHtml(t.title)}</p>
-    </li>
-  `).join('');
-
-  ticketListEl.querySelectorAll('.ticket-card').forEach((li) => {
-    li.addEventListener('click', () => selectTicket(li.dataset.id));
+  const filtered = tickets.filter((t) => {
+    const st = (ticketMeta[t.id] || {}).state || 'idle';
+    if (currentFilter === 'working') return st === 'running';
+    if (currentFilter === 'needs') return st === 'needs_approval';
+    return true;
   });
-}
 
-function renderState(state) {
-  const map = {
-    needs_approval: ['needs-approval', 'Needs Approval'],
-    running: ['running', 'Running'],
-    idle: ['idle', 'Idle']
-  };
-  const [cls, label] = map[state] || ['idle', 'Idle'];
-  stateBadgeEl.className = `badge ${cls}`;
-  stateBadgeEl.textContent = label;
-}
+  queueEmptyEl.hidden = filtered.length > 0;
 
-function renderDetail(detail) {
-  if (!detail) {
-    detailEl.innerHTML = `<p class="muted">Select a ticket to see its details.</p>`;
-    return;
-  }
-  const t = detail.ticket || detail;
-  const desc = detail.description || 'No description.';
-  detailEl.innerHTML = `
-    <div class="detail-row">
-      <span class="detail-id">${t.id}</span>
-      ${statusChip(t.status)}
-    </div>
-    <h3 class="detail-title">${escapeHtml(t.title)}</h3>
-    ${t.url ? `<div class="detail-meta">${escapeHtml(t.url)}</div>` : ''}
-    <div class="detail-desc">${escapeHtml(desc)}</div>
-  `;
+  ticketListEl.innerHTML = filtered.map((t) => {
+    const meta = ticketMeta[t.id] || { agent: 'claude', state: 'idle' };
+    const sd = stateDisplay(meta.state);
+    return `
+      <li class="ticket-card ${t.id === selectedId ? 'selected' : ''}" data-id="${t.id}">
+        <div class="card-top">
+          <span class="tid">${t.id}</span>
+          <span class="dot ${sd.cls}"></span>
+        </div>
+        <div class="card-title">${escapeHtml(t.title)}</div>
+        <div class="card-bottom">
+          <span class="agent-chip">${meta.agent}</span>
+          <span class="state-label ${sd.cls}">${sd.label}</span>
+        </div>
+      </li>
+    `;
+  }).join('');
+
+  ticketListEl.querySelectorAll('.ticket-card').forEach((card) => {
+    card.addEventListener('click', () => selectTicket(card.dataset.id));
+  });
+
+  holdingCountEl.textContent = String(holdingCount());
+  renderSprint();
 }
 
 // ---------------------------------------------------------------- terminal
 
-function terminalLog(line) {
-  const current = terminalEl.textContent || '';
-  terminalEl.textContent = current + (current && !current.endsWith('\n') ? '\n' : '') + line;
+const terminalLines = [];
+
+function termReset() {
+  terminalLines.length = 0;
+  terminalEl.innerHTML = '';
+}
+
+function termLine(text, cls = '') {
+  terminalLines.push({ text, cls });
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = text;
+  terminalEl.appendChild(div);
   terminalEl.scrollTop = terminalEl.scrollHeight;
 }
 
-function terminalClear(header) {
-  terminalEl.textContent = header;
+function termCursor() {
+  const div = document.createElement('div');
+  div.className = 'line-muted';
+  div.innerHTML = '<span class="cursor"></span>';
+  terminalEl.appendChild(div);
+  terminalEl.scrollTop = terminalEl.scrollHeight;
 }
 
 // ---------------------------------------------------------------- actions
@@ -139,95 +168,147 @@ function terminalClear(header) {
 async function selectTicket(id) {
   selectedId = id;
   selectedSessionId = null;
-  selectedDetail = null;
-
   const t = tickets.find((x) => x.id === id);
-  renderTickets();
-  terminalTitleEl.textContent = `Terminal · ${id}`;
-  terminalLabelEl.textContent = 'starting…';
-  doneBtn.disabled = false;
-  runBtn.disabled = false;
+  if (!t) return;
 
-  detailEl.innerHTML = `<p class="muted">Loading ${id}…</p>`;
+  ticketTitleEl.textContent = `${t.id} · ${t.title}`;
+  ticketPathEl.textContent = `../.holdpoint-worktrees/feat/${t.id}-${slugify(t.title)}`;
+
+  termReset();
+  renderTickets();
+
+  await spawnAndStream(t);
+}
+
+async function spawnAndStream(t) {
+  const meta = ticketMeta[t.id] || (ticketMeta[t.id] = { agent: 'claude', state: 'idle' });
+  const agent = meta.agent;
+
+  termLine(`$ ${agent} --allowedTools "Edit,Write,Bash(git diff:*)"`, 'line-muted');
+  termLine(`Reading ticket ${t.id} from ${(t.provider || 'local').replace('localmarkdown', 'markdown')}…`, 'line-bright');
+  termLine(`Branch: feat/${t.id}-${slugify(t.title)} (worktree ready)`, 'line-bright');
+  termLine('✓ Bootstrap: .env copied · node_modules linked · APP_PORT=4100', 'line-ok');
+
+  // Spawn via Tauri if available
   if (hasTauri()) {
     try {
-      selectedDetail = await invoke('get_ticket_detail', { id });
-    } catch (e) {
-      console.warn('get_ticket_detail failed', e);
-    }
-  }
-  renderDetail(selectedDetail || t);
-
-  terminalClear(`› ${id} selected\n› spawning agent (${agentSelect.value})…\n`);
-  await spawnAgent(id, t ? t.title : id);
-}
-
-async function spawnAgent(id, title) {
-  const agent = agentSelect.value || 'claude';
-  if (!hasTauri()) {
-    terminalLog('› not running in Tauri; skipping spawn');
-    return;
-  }
-  try {
-    const res = await invoke('spawn_agent', {
-      ticket_id: id,
-      ticket_title: title,
-      agent
-    });
-    selectedSessionId = res.session_id;
-    sessionStates[res.session_id] = res.state;
-    terminalLabelEl.textContent = `session ${res.session_id} · ${agent}`;
-    renderState(res.state);
-    terminalLog(`› session ${res.session_id} ready (state: ${res.state})`);
-    await streamChunks(res.session_id, agent);
-  } catch (e) {
-    console.warn('spawn_agent failed', e);
-    terminalLog(`✗ spawn failed: ${e}`);
-  }
-}
-
-async function streamChunks(sessionId, agent) {
-  const chunks = [
-    `> task ${sessionId} starting\n`,
-    `> running agent for ${sessionId}\n`,
-    `> [output] agent working on ${sessionId}\n`,
-    `> [output] more detail about ${sessionId}\n`,
-    `> [output] agent ready\n`,
-    `> task ${sessionId} complete\n`
-  ];
-  for (const chunk of chunks) {
-    try {
-      const state = await invoke('stream_pty_output', {
-        session_id: sessionId,
-        chunk,
+      const res = await invoke('spawn_agent', {
+        ticket_id: t.id,
+        ticket_title: t.title,
         agent
       });
-      terminalLog(chunk.trimEnd());
-      sessionStates[sessionId] = state;
-      renderState(state);
-      await sleep(220);
+      selectedSessionId = res.session_id;
+      sessionStates[res.session_id] = res.state;
+      meta.state = res.state;
+      renderTickets();
+    } catch (e) {
+      console.warn('spawn_agent failed', e);
+    }
+  }
+
+  const narrative = [
+    `Found issue in ${slugify(t.title)}: edge case not handled.`,
+    'Proposed change: serialize the operation with a single in-flight promise.',
+    `? Approve edit to src/${slugify(t.title).slice(0, 20)}.ts (+18 −6)? [y/N]`
+  ];
+
+  // Simulated PTY chunks driving the attention state machine
+  const chunks = [
+    { text: narrative[0], state: 'running' },
+    { text: narrative[1], state: 'running' },
+    { text: narrative[2], state: 'needs_approval' }
+  ];
+
+  for (const ch of chunks) {
+    if (hasTauri() && selectedSessionId) {
+      try {
+        const state = await invoke('stream_pty_output', {
+          session_id: selectedSessionId,
+          chunk: ch.text + '\n',
+          agent
+        });
+        meta.state = state;
+        sessionStates[selectedSessionId] = state;
+        renderTickets();
+        termLine(ch.text, ch.state === 'needs_approval' ? 'line-warn' : 'line-bright');
+        await sleep(350);
+        continue;
+      } catch (e) {
+        console.warn('stream_pty_output failed', e);
+      }
+    }
+    // Fallback (non-Tauri): animate locally
+    meta.state = ch.state;
+    renderTickets();
+    termLine(ch.text, ch.state === 'needs_approval' ? 'line-warn' : 'line-bright');
+    await sleep(400);
+  }
+  termCursor();
+}
+
+function slugify(s) {
+  return String(s)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+}
+
+async function sendToAgent() {
+  const text = agentInputEl.value.trim();
+  if (!text || !selectedId) return;
+  agentInputEl.value = '';
+  termLine(`› ${text}`, 'line-bright');
+  const meta = ticketMeta[selectedId] || { agent: 'claude', state: 'idle' };
+  if (hasTauri() && selectedSessionId) {
+    try {
+      const state = await invoke('stream_pty_output', {
+        session_id: selectedSessionId,
+        chunk: text + '\n',
+        agent: meta.agent
+      });
+      meta.state = state;
+      renderTickets();
     } catch (e) {
       console.warn('stream_pty_output failed', e);
     }
+  } else {
+    meta.state = 'running';
+    renderTickets();
   }
+  termCursor();
 }
 
-async function markDone() {
+async function approve() {
   if (!selectedId) return;
-  if (!hasTauri()) {
-    terminalLog('› not running in Tauri; cannot transition');
-    return;
+  if (hasTauri() && selectedSessionId) {
+    try {
+      const state = await invoke('stream_pty_output', {
+        session_id: selectedSessionId,
+        chunk: 'y\n',
+        agent: (ticketMeta[selectedId] || {}).agent || 'claude'
+      });
+      ticketMeta[selectedId].state = state;
+      renderTickets();
+      termLine('✓ approved — continuing', 'line-ok');
+      return;
+    } catch (e) {
+      console.warn('approve failed', e);
+    }
   }
-  try {
-    await invoke('transition_ticket', { id: selectedId, status: 'done' });
-    terminalLog(`› transitioned ${selectedId} → done`);
-    const t = tickets.find((x) => x.id === selectedId);
-    if (t) t.status = 'done';
-    renderTickets();
-  } catch (e) {
-    console.warn('transition_ticket failed', e);
-    terminalLog(`✗ transition failed: ${e}`);
-  }
+  ticketMeta[selectedId].state = 'running';
+  renderTickets();
+  termLine('✓ approved — continuing', 'line-ok');
+}
+
+async function restartAgent() {
+  if (!selectedId) return;
+  const t = tickets.find((x) => x.id === selectedId);
+  if (!t) return;
+  termReset();
+  ticketMeta[t.id].state = 'idle';
+  renderTickets();
+  await spawnAndStream(t);
 }
 
 // ---------------------------------------------------------------- helpers
@@ -244,22 +325,29 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 // ---------------------------------------------------------------- wiring
 
-agentSelect.addEventListener('change', (e) => {
-  terminalLog(`› agent set to ${e.target.value}`);
+filterTabsEl.addEventListener('click', (e) => {
+  const tab = e.target.closest('.tab');
+  if (!tab) return;
+  currentFilter = tab.dataset.filter;
+  filterTabsEl.querySelectorAll('.tab').forEach((x) => x.classList.toggle('active', x === tab));
+  renderTickets();
 });
 
-restoreBtn.addEventListener('click', restoreSessions);
-runBtn.addEventListener('click', () => {
-  if (selectedId) {
-    const t = tickets.find((x) => x.id === selectedId);
-    terminalClear(`› re-running agent for ${selectedId}…\n`);
-    spawnAgent(selectedId, t ? t.title : selectedId);
-  }
+agentInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') sendToAgent();
 });
-doneBtn.addEventListener('click', markDone);
+
+el('approve-btn').addEventListener('click', approve);
+el('restart-btn').addEventListener('click', restartAgent);
+el('diff-btn').addEventListener('click', () => termLine('› diff viewer not wired yet', 'line-muted'));
 
 // ---------------------------------------------------------------- init
 
-renderState('idle');
-loadTickets();
-restoreSessions();
+(async () => {
+  renderTickets();
+  await loadTickets();
+  await restoreSessions();
+  if (tickets.length) {
+    await selectTicket(tickets[0].id);
+  }
+})();
