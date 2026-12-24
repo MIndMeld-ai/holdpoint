@@ -56,6 +56,7 @@ pub enum ProviderKind {
     Jira,
     Github,
     Linear,
+    Shortcut,
     LocalMarkdown,
 }
 

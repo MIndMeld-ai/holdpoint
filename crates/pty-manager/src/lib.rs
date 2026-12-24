@@ -186,6 +186,61 @@ impl AgentRunner for OpenCodeRunner {
     }
 }
 
+
+/// Runner for Google Gemini CLI.
+#[derive(Debug, Clone)]
+pub struct GeminiRunner;
+
+impl AgentRunner for GeminiRunner {
+    fn build_command(&self, ticket: &Ticket, worktree_path: &Path) -> Vec<String> {
+        let prompt = format!(
+            "Work on ticket {}: {}. The repository worktree is {}.",
+            ticket.id,
+            ticket.title,
+            worktree_path.display()
+        );
+        vec!["gemini".into(), prompt]
+    }
+
+    fn detect_state(&self, pty_chunk: &str) -> AgentState {
+        let lower = pty_chunk.to_lowercase();
+        if lower.contains("approval required") || lower.contains("needs approval") {
+            AgentState::NeedsApproval
+        } else if lower.contains("idle") || lower.contains("awaiting input") {
+            AgentState::Idle
+        } else {
+            AgentState::Running
+        }
+    }
+}
+
+/// Runner for GitHub Copilot CLI.
+#[derive(Debug, Clone)]
+pub struct CopilotRunner;
+
+impl AgentRunner for CopilotRunner {
+    fn build_command(&self, ticket: &Ticket, worktree_path: &Path) -> Vec<String> {
+        let prompt = format!(
+            "Work on ticket {}: {}. The repository worktree is {}.",
+            ticket.id,
+            ticket.title,
+            worktree_path.display()
+        );
+        vec!["copilot".into(), prompt]
+    }
+
+    fn detect_state(&self, pty_chunk: &str) -> AgentState {
+        let lower = pty_chunk.to_lowercase();
+        if lower.contains("approval required") || lower.contains("needs approval") {
+            AgentState::NeedsApproval
+        } else if lower.contains("idle") || lower.contains("awaiting input") {
+            AgentState::Idle
+        } else {
+            AgentState::Running
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PtyManager enhancements
 // ---------------------------------------------------------------------------

@@ -460,3 +460,10 @@ html, body {
 .field:focus { border-color: var(--amber); }
 .modal-repos { display: flex; flex-wrap: wrap; gap: 6px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+/* ---------------- Settings modal ---------------- */
+.settings-modal { width: 520px; }
+.settings-section { display: flex; flex-direction: column; gap: 6px; }
+.settings-section.select .field { height: 38px; padding: 8px 10px; }
+.cli-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.cli-grid .repo-chip { cursor: pointer; }

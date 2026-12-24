@@ -20,7 +20,91 @@ const newTicketTitle = el('new-ticket-title');
 const newTicketDesc = el('new-ticket-desc');
 const newTicketRepos = el('new-ticket-repos');
 
+const settingsBtn = el('settings-btn');
+const settingsModal = el('settings-modal');
+const settingTicketing = el('setting-ticketing');
+const settingVcs = el('setting-vcs');
+const settingCliPlatforms = el('setting-cli-platforms');
+
+const AGENT_LABELS = {
+  claude: 'Claude Code',
+  codex: 'Codex CLI',
+  gemini: 'Google Gemini',
+  copilot: 'GitHub Copilot',
+  opencode: 'OpenCode'
+};
+
 let availableRepos = [];
+let settings = {
+  ticketing: 'local',
+  version_control: 'github',
+  cli_platforms: ['claude', 'codex', 'opencode']
+};
+
+// Rebuild the agent dropdown to only show enabled CLI platforms.
+function renderAgentOptions() {
+  const platforms = (settings.cli_platforms && settings.cli_platforms.length)
+    ? settings.cli_platforms
+    : ['claude'];
+  const current = agentSelect.value;
+  agentSelect.innerHTML = platforms.map((p) => {
+    const label = AGENT_LABELS[p] || p;
+    return `<option value="${p}">${label}</option>`;
+  }).join('');
+  if (platforms.includes(current)) agentSelect.value = current;
+}
+
+async function loadSettings() {
+  if (hasTauri()) {
+    try {
+      const s = await invoke('get_settings');
+      if (s && s.ticketing) settings = { ...settings, ...s };
+    } catch (e) {
+      console.warn('get_settings failed', e);
+    }
+  }
+  renderAgentOptions();
+}
+
+function openSettingsModal() {
+  settingTicketing.value = settings.ticketing || 'local';
+  settingVcs.value = settings.version_control || 'github';
+  settingCliPlatforms.querySelectorAll('.repo-chip').forEach((chip) => {
+    const on = (settings.cli_platforms || []).includes(chip.dataset.cli);
+    chip.classList.toggle('on', on);
+  });
+  settingsModal.hidden = false;
+}
+
+function closeSettingsModal() {
+  settingsModal.hidden = true;
+}
+
+async function saveSettings() {
+  const platforms = Array.from(settingCliPlatforms.querySelectorAll('.repo-chip.on'))
+    .map((c) => c.dataset.cli);
+  if (!platforms.length) {
+    // keep at least one
+    platforms.push('claude');
+  }
+  settings = {
+    ticketing: settingTicketing.value,
+    version_control: settingVcs.value,
+    cli_platforms: platforms
+  };
+  if (hasTauri()) {
+    try {
+      await invoke('save_settings', { settings });
+    } catch (e) {
+      console.warn('save_settings failed', e);
+    }
+  }
+  renderAgentOptions();
+  settingsModal.hidden = true;
+  // Ticket provider may have changed — reload tickets from the new provider.
+  await loadTickets();
+  if (tickets.length) await selectTicket(tickets[0].id);
+}
 
 const MOCK_TICKETS = [
   { id: 'ENG-412', title: 'Fix auth token refresh race', status: 'in_progress', provider: 'localmarkdown' },
@@ -512,12 +596,24 @@ el('new-ticket-create').addEventListener('click', createNewTicket);
 newTicketTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter') createNewTicket(); });
 newTicketModal.addEventListener('click', (e) => { if (e.target === newTicketModal) closeNewTicketModal(); });
 
+settingsBtn.addEventListener('click', openSettingsModal);
+el('settings-cancel').addEventListener('click', closeSettingsModal);
+el('settings-save').addEventListener('click', saveSettings);
+settingsModal.addEventListener('click', (e) => { if (e.target === settingsModal) closeSettingsModal(); });
+settingCliPlatforms.addEventListener('click', (e) => {
+  const chip = e.target.closest('.repo-chip');
+  if (!chip) return;
+  e.preventDefault();
+  chip.classList.toggle('on');
+});
+
 // ---------------------------------------------------------------- init
 
 (async () => {
   renderTickets();
   await setupPtyListener();
   await loadRepos();
+  await loadSettings();
   await loadTickets();
   await restoreSessions();
   if (tickets.length) {

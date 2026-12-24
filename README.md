@@ -12,6 +12,9 @@ Open-source, Linux-first developer workspace written in **Rust** that connects r
 | Workspace Manager | git2 (or structured git CLI wrapper) | Worktree creation, `.holdpoint.toml` bootstrap execution, diff summary, cleanup |
 | State & Config | rusqlite (or sqlx) + serde / toml | Session persistence, crash recovery, user/repo TOML configuration |
 
+## Screenshot
+![Screenshot](holdpoint_screenshot.png)
+
 ## Roadmap
 
 See [PROJECT_PLAN.md](PROJECT_PLAN.md) for phases.

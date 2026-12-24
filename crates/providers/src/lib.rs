@@ -1020,6 +1020,130 @@ impl holdpoint_core::TicketProvider for LinearProvider {
     }
 }
 
+
+// ===========================================================================
+// Shortcut (formerly Clubhouse) provider
+// ===========================================================================
+
+/// Reads tickets from Shortcut via its REST API v3.
+///
+/// Env:
+/// - `SHORTCUT_API_TOKEN` — API token (required)
+/// - `SHORTCUT_API_URL` — optional base URL (default https://api.app.shortcut.com/api/v3)
+#[derive(Debug, Clone)]
+pub struct ShortcutProvider {
+    client: Client,
+    base_url: String,
+    token: String,
+}
+
+impl ShortcutProvider {
+    pub fn new() -> Result<Self> {
+        let token = env::var("SHORTCUT_API_TOKEN")
+            .context("SHORTCUT_API_TOKEN env var is required for ShortcutProvider")?;
+        let base_url = env::var("SHORTCUT_API_URL")
+            .unwrap_or_else(|_| "https://api.app.shortcut.com/api/v3".to_string());
+        let client = Client::builder()
+            .user_agent("holdpoint")
+            .build()
+            .context("failed to build Shortcut HTTP client")?;
+        Ok(Self { client, base_url, token })
+    }
+
+    fn stories_url(&self) -> String {
+        format!("{}/stories", self.base_url)
+    }
+
+    fn story_url(&self, id: &str) -> String {
+        format!("{}/stories/{}", self.base_url, id)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct ShortcutStory {
+    id: i64,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    completed: Option<bool>,
+    #[serde(default)]
+    app_url: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+fn shortcut_status(completed: Option<bool>) -> TicketStatus {
+    if completed.unwrap_or(false) {
+        TicketStatus::Done
+    } else {
+        TicketStatus::ToDo
+    }
+}
+
+impl holdpoint_core::TicketProvider for ShortcutProvider {
+    fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
+        let url = self.stories_url();
+        let stories: Vec<ShortcutStory> = self
+            .client
+            .get(&url)
+            .header("Shortcut-Token", &self.token)
+            .send()
+            .with_context(|| format!("failed to fetch Shortcut stories from {url}"))?
+            .error_for_status()
+            .with_context(|| format!("Shortcut API returned error for {url}"))?
+            .json()
+            .context("failed to parse Shortcut stories response")?;
+        Ok(stories
+            .into_iter()
+            .map(|s| Ticket {
+                id: s.id.to_string(),
+                title: s.name,
+                status: shortcut_status(s.completed),
+                provider: ProviderKind::Shortcut,
+                url: s.app_url,
+                repos: Vec::new(),
+            })
+            .collect())
+    }
+
+    fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
+        let url = self.story_url(id);
+        let story: ShortcutStory = self
+            .client
+            .get(&url)
+            .header("Shortcut-Token", &self.token)
+            .send()
+            .with_context(|| format!("failed to fetch Shortcut story {id}"))?
+            .error_for_status()
+            .with_context(|| format!("Shortcut API returned error for story {id}"))?
+            .json()
+            .context("failed to parse Shortcut story response")?;
+        let description = story.description.unwrap_or_default();
+        Ok(Some(TicketDetail {
+            ticket: Ticket {
+                id: story.id.to_string(),
+                title: story.name,
+                status: shortcut_status(story.completed),
+                provider: ProviderKind::Shortcut,
+                url: story.app_url,
+                repos: Vec::new(),
+            },
+            description: description.clone(),
+            comments: vec![TicketComment {
+                author: String::new(),
+                body: description,
+                created_at: story.created_at.unwrap_or_default(),
+            }],
+        }))
+    }
+
+    fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
+        bail!("transition_status is not yet supported by ShortcutProvider")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Provider factory
 // ---------------------------------------------------------------------------
@@ -1092,6 +1216,9 @@ pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_
         }
         "linear" => {
             Ok(Box::new(LinearProvider::new()?))
+        }
+        "shortcut" => {
+            Ok(Box::new(ShortcutProvider::new()?))
         }
         _ => Ok(Box::new(LocalMarkdownProvider::new(local_dir))),
     }

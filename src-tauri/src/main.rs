@@ -7,7 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Ticket, TicketProvider, TicketDetail, TicketStatus};
-use pty_manager::{ClaudeCodeRunner, CodexRunner, OpenCodeRunner, PtyManager};
+use pty_manager::{ClaudeCodeRunner, CodexRunner, CopilotRunner, GeminiRunner, OpenCodeRunner, PtyManager};
 use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
 use storage::SessionStore;
@@ -42,6 +42,8 @@ fn main() {
             create_ticket,
             set_ticket_repos,
             send_pty_input,
+            get_settings,
+            save_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -80,6 +82,8 @@ fn runner_for(agent: &str) -> Box<dyn AgentRunner> {
     match agent {
         "codex" => Box::new(CodexRunner),
         "opencode" => Box::new(OpenCodeRunner),
+        "gemini" => Box::new(GeminiRunner),
+        "copilot" => Box::new(CopilotRunner),
         _ => Box::new(ClaudeCodeRunner),
     }
 }
@@ -338,4 +342,72 @@ async fn restore_sessions(db_path: String) -> Result<Vec<serde_json::Value>, Str
 #[tauri::command]
 fn render_branch(template: String, ticket_key: String, title: String) -> String {
     render_branch_template(&template, &ticket_key, &title)
+}
+
+// ---------------------------------------------------------------------------
+// Settings (ticketing, version control, CLI platforms)
+// ---------------------------------------------------------------------------
+
+/// Read UI settings from `.holdpoint.toml`.
+#[tauri::command]
+async fn get_settings() -> Result<serde_json::Value, String> {
+    let p = repo_root().join(".holdpoint.toml");
+    let raw = std::fs::read_to_string(&p).unwrap_or_default();
+    let v: toml::Value = raw
+        .parse::<toml::Value>()
+        .unwrap_or_else(|_| toml::Value::Table(Default::default()));
+
+    let ticketing = v
+        .get("provider")
+        .and_then(|x| x.get("type"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("local")
+        .to_string();
+    let version_control = v
+        .get("version_control")
+        .and_then(|x| x.get("type"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("github")
+        .to_string();
+    let cli_platforms: Vec<String> = v
+        .get("cli")
+        .and_then(|x| x.get("platforms"))
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_else(|| vec!["claude".to_string()]);
+
+    Ok(serde_json::json!({
+        "ticketing": ticketing,
+        "version_control": version_control,
+        "cli_platforms": cli_platforms,
+    }))
+}
+
+/// Persist UI settings to `.holdpoint.toml`.
+#[tauri::command]
+async fn save_settings(settings: serde_json::Value) -> Result<(), String> {
+    let p = repo_root().join(".holdpoint.toml");
+    let raw = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(t) = settings.get("ticketing").and_then(|x| x.as_str()) {
+        doc["provider"]["type"] = toml_edit::value(t);
+    }
+    if let Some(vc) = settings.get("version_control").and_then(|x| x.as_str()) {
+        doc["version_control"]["type"] = toml_edit::value(vc);
+    }
+    if let Some(platforms) = settings.get("cli_platforms").and_then(|x| x.as_array()) {
+        let mut arr = toml_edit::Array::new();
+        for item in platforms {
+            if let Some(s) = item.as_str() {
+                arr.push(s);
+            }
+        }
+        doc["cli"]["platforms"] = toml_edit::value(arr);
+    }
+
+    std::fs::write(&p, doc.to_string()).map_err(|e| e.to_string())?;
+    Ok(())
 }

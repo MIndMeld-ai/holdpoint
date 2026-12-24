@@ -92,6 +92,49 @@
     </div>
   </div>
 
+  <!-- Settings modal -->
+  <div class="modal-backdrop" id="settings-modal" hidden>
+    <div class="modal settings-modal">
+      <h3>Settings</h3>
+
+      <div class="settings-section">
+        <div class="label">PROJECT MANAGEMENT / TICKETING</div>
+        <select id="setting-ticketing" class="field">
+          <option value="local">Local Markdown (solo)</option>
+          <option value="jira">Jira</option>
+          <option value="shortcut">Shortcut</option>
+          <option value="linear">Linear</option>
+          <option value="github">GitHub Issues</option>
+        </select>
+      </div>
+
+      <div class="settings-section">
+        <div class="label">VERSION CONTROL</div>
+        <select id="setting-vcs" class="field">
+          <option value="github">GitHub</option>
+          <option value="gitlab">GitLab</option>
+          <option value="bitbucket">BitBucket</option>
+        </select>
+      </div>
+
+      <div class="settings-section">
+        <div class="label">CLI PLATFORMS (choose one or more)</div>
+        <div class="cli-grid" id="setting-cli-platforms">
+          <label class="repo-chip on" data-cli="claude"><span class="tick">✓</span>Claude</label>
+          <label class="repo-chip" data-cli="codex"><span class="tick">✓</span>Codex</label>
+          <label class="repo-chip" data-cli="gemini"><span class="tick">✓</span>Google Gemini</label>
+          <label class="repo-chip" data-cli="copilot"><span class="tick">✓</span>GitHub Copilot</label>
+          <label class="repo-chip" data-cli="opencode"><span class="tick">✓</span>OpenCode</label>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn ghost" id="settings-cancel">Cancel</button>
+        <button class="btn amber" id="settings-save">Save</button>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

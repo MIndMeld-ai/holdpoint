@@ -55,3 +55,11 @@ default = "claude"
 [agents.claude]
 command = "claude"
 args = ["--allowedTools", "Edit,Write,BBash(git diff:*)"]
+
+[version_control]
+# Supported: "github", "gitlab", "bitbucket"
+type = "github"
+
+[cli]
+# Enabled agent CLI platforms (one or more)
+platforms = ["claude", "codex", "opencode"]
