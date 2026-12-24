@@ -83,12 +83,25 @@ impl Sprint {
 }
 
 /// Sprint lifecycle state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SprintState {
+    #[default]
     Active,
     Future,
     Closed,
+}
+
+/// Draft for a new or edited sprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SprintDraft {
+    pub name: String,
+    #[serde(default)]
+    pub state: SprintState,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
 }
 
 /// Draft for a new ticket passed to `TicketProvider::create_ticket`.
@@ -206,6 +219,31 @@ pub trait TicketProvider: Send + Sync + std::any::Any {
         let _ = draft;
         Err(anyhow::anyhow!("create_ticket is not supported by this provider"))
     }
+
+    /// Create a sprint on the provider and return it.
+    /// Providers without sprint write support return an error.
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let _ = draft;
+        Err(anyhow::anyhow!("create_sprint is not supported by this provider"))
+    }
+
+    /// Update an existing sprint in place (matched by id).
+    fn update_sprint(&self, sprint: &Sprint) -> Result<()> {
+        let _ = sprint;
+        Err(anyhow::anyhow!("update_sprint is not supported by this provider"))
+    }
+
+    /// Delete a sprint by id.
+    fn delete_sprint(&self, id: &str) -> Result<()> {
+        let _ = id;
+        Err(anyhow::anyhow!("delete_sprint is not supported by this provider"))
+    }
+
+    /// True when sprints can be fully managed (created, edited, deleted)
+    /// through HoldPoint — the local markdown provider.
+    fn sprint_management_supported(&self) -> bool {
+        false
+    }
 }
 
 /// Standardizes build-command generation and PTY output detection for any CLI agent.
@@ -238,5 +276,21 @@ impl TicketProvider for Box<dyn TicketProvider> {
 
     fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
         self.as_ref().create_ticket(draft)
+    }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        self.as_ref().create_sprint(draft)
+    }
+
+    fn update_sprint(&self, sprint: &Sprint) -> Result<()> {
+        self.as_ref().update_sprint(sprint)
+    }
+
+    fn delete_sprint(&self, id: &str) -> Result<()> {
+        self.as_ref().delete_sprint(id)
+    }
+
+    fn sprint_management_supported(&self) -> bool {
+        self.as_ref().sprint_management_supported()
     }
 }

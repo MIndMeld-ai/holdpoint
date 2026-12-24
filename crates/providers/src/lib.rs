@@ -7,7 +7,7 @@
 pub use holdpoint_core::TicketProvider;
 
 use anyhow::{bail, Context, Result};
-use holdpoint_core::{Ticket, TicketStatus, TicketDetail, TicketComment, ProviderKind, Sprint, SprintState, TicketDraft};
+use holdpoint_core::{Ticket, TicketStatus, TicketDetail, TicketComment, ProviderKind, Sprint, SprintDraft, SprintState, TicketDraft};
 use chrono::Utc;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,52 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
     fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
         create_local_ticket(&self.tickets_dir, draft)
     }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let mut sprints = parse_local_sprints(&read_sprints_file(&self.tickets_dir));
+        // Unique id: slug of the name, with -2, -3… suffixes on collision.
+        let base = slugify(&draft.name);
+        let mut id = base.clone();
+        let mut n = 1;
+        while sprints.iter().any(|s| s.id == id) {
+            n += 1;
+            id = format!("{}-{}", base, n);
+        }
+        let sprint = Sprint {
+            id,
+            name: draft.name.trim().to_string(),
+            state: draft.state,
+            start_date: draft.start_date.clone(),
+            end_date: draft.end_date.clone(),
+        };
+        sprints.push(sprint.clone());
+        write_local_sprints(&self.tickets_dir, &sprints)?;
+        Ok(sprint)
+    }
+
+    fn update_sprint(&self, sprint: &Sprint) -> Result<()> {
+        let mut sprints = parse_local_sprints(&read_sprints_file(&self.tickets_dir));
+        let existing = sprints
+            .iter_mut()
+            .find(|s| s.id == sprint.id)
+            .with_context(|| format!("sprint {} not found", sprint.id))?;
+        *existing = sprint.clone();
+        write_local_sprints(&self.tickets_dir, &sprints)
+    }
+
+    fn delete_sprint(&self, id: &str) -> Result<()> {
+        let mut sprints = parse_local_sprints(&read_sprints_file(&self.tickets_dir));
+        let before = sprints.len();
+        sprints.retain(|s| s.id != id);
+        if sprints.len() == before {
+            bail!("sprint {id} not found");
+        }
+        write_local_sprints(&self.tickets_dir, &sprints)
+    }
+
+    fn sprint_management_supported(&self) -> bool {
+        true
+    }
 }
 
 /// Metadata keys understood on markdown ticket files.
@@ -245,6 +291,42 @@ fn slugify(s: &str) -> String {
         .collect();
     let slug = slug.trim_matches('-').to_string();
     if slug.is_empty() { "sprint".to_string() } else { slug }
+}
+
+/// Read the raw `sprints.md` content (empty string when absent).
+fn read_sprints_file(tickets_dir: &std::path::Path) -> String {
+    std::fs::read_to_string(tickets_dir.join("sprints.md")).unwrap_or_default()
+}
+
+/// Serialize sprints back into `tickets/sprints.md`.
+///
+/// `id:` is written only when it differs from the slugified name, and
+/// `state:` only when not active, keeping hand-written files minimal.
+/// Unknown lines/comments in the file are not preserved.
+pub fn write_local_sprints(tickets_dir: &std::path::Path, sprints: &[Sprint]) -> Result<()> {
+    std::fs::create_dir_all(tickets_dir)
+        .with_context(|| format!("failed to create tickets dir {}", tickets_dir.display()))?;
+    let mut out = String::from("# Sprints\n");
+    for s in sprints {
+        out.push_str(&format!("\n## {}\n", s.name.trim()));
+        if s.id != slugify(&s.name) {
+            out.push_str(&format!("id: {}\n", s.id));
+        }
+        if let Some(d) = &s.start_date {
+            out.push_str(&format!("start: {}\n", d));
+        }
+        if let Some(d) = &s.end_date {
+            out.push_str(&format!("end: {}\n", d));
+        }
+        match s.state {
+            SprintState::Active => {}
+            SprintState::Future => out.push_str("state: future\n"),
+            SprintState::Closed => out.push_str("state: closed\n"),
+        }
+    }
+    let path = tickets_dir.join("sprints.md");
+    std::fs::write(&path, out)
+        .with_context(|| format!("failed writing {}", path.display()))
 }
 
 /// Parse the optional `repos:` metadata line from a markdown ticket file.
@@ -673,6 +755,33 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
             ..Ticket::default()
         })
     }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let url = self.milestones_url();
+        let payload = serde_json::json!({
+            "title": draft.name.trim(),
+            "state": "open",
+            "due_on": draft.end_date,
+        });
+        let milestone: GitHubMilestone = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("token {}", self.token))
+            .json(&payload)
+            .send()
+            .with_context(|| format!("failed to create GitHub milestone at {url}"))?
+            .error_for_status()
+            .with_context(|| format!("GitHub API returned error creating milestone at {url}"))?
+            .json()
+            .context("failed to parse GitHub milestone response")?;
+        Ok(Sprint {
+            id: milestone.number.to_string(),
+            name: milestone.title,
+            state: SprintState::Active,
+            start_date: None,
+            end_date: milestone.due_on,
+        })
+    }
 }
 
 // ===========================================================================
@@ -1005,6 +1114,56 @@ impl holdpoint_core::TicketProvider for JiraProvider {
             ..Ticket::default()
         })
     }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let url = format!("{}/rest/agile/1.0/sprint", self.base_url);
+        let mut payload = serde_json::json!({ "name": draft.name.trim() });
+        if let Some(d) = &draft.start_date {
+            payload["startDate"] = serde_json::json!(d);
+        }
+        if let Some(d) = &draft.end_date {
+            payload["endDate"] = serde_json::json!(d);
+        }
+        if let Some(b) = &self.board_id {
+            if let Ok(n) = b.parse::<i64>() {
+                payload["originBoardId"] = serde_json::json!(n);
+            }
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct JiraSprintCreated {
+            id: i64,
+            name: String,
+            #[serde(default)]
+            state: Option<String>,
+            #[serde(default)]
+            start_date: Option<String>,
+            #[serde(default)]
+            end_date: Option<String>,
+        }
+        let created: JiraSprintCreated = self
+            .client
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(&payload)
+            .send()
+            .with_context(|| format!("failed to create Jira sprint at {url}"))?
+            .error_for_status()
+            .with_context(|| format!("Jira API returned error creating sprint at {url}"))?
+            .json()
+            .context("failed to parse Jira sprint response")?;
+        Ok(Sprint {
+            id: created.id.to_string(),
+            name: created.name,
+            state: match created.state.as_deref() {
+                Some("future") => SprintState::Future,
+                Some("closed") => SprintState::Closed,
+                _ => SprintState::Active,
+            },
+            start_date: created.start_date,
+            end_date: created.end_date,
+        })
+    }
 }
 
 // ===========================================================================
@@ -1034,6 +1193,48 @@ impl LinearProvider {
             .context("failed to build Linear HTTP client")?;
 
         Ok(Self { client, api_url, token })
+    }
+
+    /// Resolve the first team's id (Linear requires a teamId on creation).
+    fn first_team_id(&self) -> Result<String> {
+        let teams_query = r#"
+            query {
+                teams(first: 1) { nodes { id name } }
+            }
+        "#;
+        #[derive(Deserialize)]
+        struct LinearTeamsData {
+            teams: LinearTeamConnection,
+        }
+        #[derive(Deserialize)]
+        struct LinearTeamConnection {
+            nodes: Vec<LinearTeamRef>,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct LinearTeamRef {
+            id: String,
+            name: String,
+        }
+        let response: LinearGraphQLResponse<LinearTeamsData> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest { query: teams_query.to_string() })
+            .send()
+            .context("failed to query Linear teams")?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+        if let Some(errors) = response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        response
+            .data
+            .and_then(|d| d.teams.nodes.into_iter().next())
+            .map(|t| t.id)
+            .context("no Linear team found")
     }
 }
 
@@ -1473,44 +1674,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
     }
 
     fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
-        // Resolve the first team (Linear requires a teamId on issue creation).
-        let teams_query = r#"
-            query {
-                teams(first: 1) { nodes { id name } }
-            }
-        "#;
-        #[derive(Deserialize)]
-        struct LinearTeamsData {
-            teams: LinearTeamConnection,
-        }
-        #[derive(Deserialize)]
-        struct LinearTeamConnection {
-            nodes: Vec<LinearTeamRef>,
-        }
-        #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct LinearTeamRef {
-            id: String,
-            name: String,
-        }
-        let teams_response: LinearGraphQLResponse<LinearTeamsData> = self
-            .client
-            .post(&self.api_url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .json(&LinearGraphQLRequest { query: teams_query.to_string() })
-            .send()
-            .context("failed to query Linear teams")?
-            .error_for_status()
-            .context("Linear GraphQL returned HTTP error")?
-            .json()
-            .context("failed to parse Linear GraphQL response")?;
-        if let Some(errors) = teams_response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
-        }
-        let team = teams_response
-            .data
-            .and_then(|d| d.teams.nodes.into_iter().next())
-            .context("no Linear team found for issue creation")?;
+        let team_id = self.first_team_id()?;
 
         // Map t-shirt sizing onto Linear's 0-8 estimate scale.
         let estimate = draft.sizing.as_deref().map(|s| match s.to_uppercase().as_str() {
@@ -1521,7 +1685,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             _ => 4,
         });
         let mut input = serde_json::json!({
-            "teamId": team.id,
+            "teamId": team_id,
             "title": draft.title.trim(),
         });
         if !draft.description.trim().is_empty() {
@@ -1585,6 +1749,74 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             sprint: draft.sprint.clone(),
             sizing: draft.sizing.clone(),
             ..Ticket::default()
+        })
+    }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let team_id = self.first_team_id()?;
+        let mut input = serde_json::json!({
+            "teamId": team_id,
+            "name": draft.name.trim(),
+        });
+        if let Some(d) = &draft.start_date {
+            input["startsAt"] = serde_json::json!(d);
+        }
+        if let Some(d) = &draft.end_date {
+            input["endsAt"] = serde_json::json!(d);
+        }
+        let mutation = format!(
+            r#"{{
+                cycleCreate(input: {}) {{
+                    success
+                    cycle {{ id name startsAt endsAt }}
+                }}
+            }}"#,
+            serde_json::to_string(&input).context("failed to serialize cycle input")?
+        );
+        #[derive(Deserialize)]
+        struct LinearCycleCreateData {
+            #[serde(rename = "cycleCreate")]
+            cycle_create: LinearCycleCreatePayload,
+        }
+        #[derive(Deserialize)]
+        struct LinearCycleCreatePayload {
+            success: bool,
+            cycle: Option<LinearCreatedCycle>,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct LinearCreatedCycle {
+            id: String,
+            name: String,
+            #[serde(default, rename = "startsAt")]
+            starts_at: Option<String>,
+            #[serde(default, rename = "endsAt")]
+            ends_at: Option<String>,
+        }
+        let response: LinearGraphQLResponse<LinearCycleCreateData> = self
+            .client
+            .post(&self.api_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&LinearGraphQLRequest { query: mutation })
+            .send()
+            .context("failed to create Linear cycle")?
+            .error_for_status()
+            .context("Linear GraphQL returned HTTP error")?
+            .json()
+            .context("failed to parse Linear GraphQL response")?;
+        if let Some(errors) = response.errors {
+            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        let cycle = response
+            .data
+            .and_then(|d| d.cycle_create.cycle)
+            .context("Linear cycleCreate did not return a cycle")?;
+        Ok(Sprint {
+            id: cycle.id,
+            name: cycle.name,
+            state: SprintState::Future,
+            start_date: cycle.starts_at,
+            end_date: cycle.ends_at,
         })
     }
 }
@@ -1831,6 +2063,38 @@ impl holdpoint_core::TicketProvider for ShortcutProvider {
             ..Ticket::default()
         })
     }
+
+    fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
+        let group_id = self.resolve_group_id()?;
+        let url = self.iterations_url(&group_id);
+        let payload = serde_json::json!({
+            "name": draft.name.trim(),
+            "start_date": draft.start_date,
+            "end_date": draft.end_date,
+        });
+        let iteration: ShortcutIteration = self
+            .client
+            .post(&url)
+            .header("Shortcut-Token", &self.token)
+            .json(&payload)
+            .send()
+            .with_context(|| format!("failed to create Shortcut iteration at {url}"))?
+            .error_for_status()
+            .with_context(|| format!("Shortcut API returned error creating iteration at {url}"))?
+            .json()
+            .context("failed to parse Shortcut iteration response")?;
+        Ok(Sprint {
+            id: iteration.id,
+            name: iteration.name,
+            state: match iteration.status.as_deref() {
+                Some("done") => SprintState::Closed,
+                Some("started") | Some("in_progress") => SprintState::Active,
+                _ => SprintState::Future,
+            },
+            start_date: iteration.start_date,
+            end_date: iteration.end_date,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2055,6 +2319,72 @@ mod sprints_excluded_tests {
         let sprints = provider.fetch_sprints().unwrap();
         assert_eq!(sprints.len(), 1);
         assert_eq!(sprints[0].name, "Current");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sprint_crud_tests {
+    use super::*;
+    use holdpoint_core::TicketProvider;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("holdpoint-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_sprint_crud_round_trip() {
+        let dir = tmp_dir("sprint-crud");
+        let provider = LocalMarkdownProvider::new(&dir);
+        assert!(provider.sprint_management_supported());
+
+        // Create two sprints (same name -> unique ids).
+        let a = provider
+            .create_sprint(&SprintDraft {
+                name: "Auth rework".to_string(),
+                state: SprintState::Active,
+                start_date: Some("2026-12-15".to_string()),
+                end_date: Some("2026-12-29".to_string()),
+            })
+            .unwrap();
+        let b = provider
+            .create_sprint(&SprintDraft {
+                name: "Auth rework".to_string(),
+                state: SprintState::Future,
+                start_date: None,
+                end_date: None,
+            })
+            .unwrap();
+        assert_eq!(a.id, "auth-rework");
+        assert_eq!(b.id, "auth-rework-2");
+
+        // The file is written and re-parses to the same sprints.
+        let listed = provider.fetch_sprints().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "auth-rework");
+        assert_eq!(listed[1].state, SprintState::Future);
+        assert!(dir.join("sprints.md").exists());
+
+        // Update one.
+        let mut edited = listed[1].clone();
+        edited.name = "Auth rework v2".to_string();
+        edited.state = SprintState::Active;
+        edited.start_date = Some("2027-01-05".to_string());
+        provider.update_sprint(&edited).unwrap();
+        let listed = provider.fetch_sprints().unwrap();
+        assert_eq!(listed[1].name, "Auth rework v2");
+        assert_eq!(listed[1].start_date.as_deref(), Some("2027-01-05"));
+        assert_eq!(listed[1].state, SprintState::Active);
+
+        // Delete one; missing ids error.
+        provider.delete_sprint("auth-rework-2").unwrap();
+        let listed = provider.fetch_sprints().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(provider.delete_sprint("auth-rework-2").is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

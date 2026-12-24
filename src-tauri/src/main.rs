@@ -6,7 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Sprint, Ticket, TicketDraft, TicketProvider, TicketDetail, TicketStatus};
+use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Sprint, SprintDraft, SprintState, Ticket, TicketDraft, TicketProvider, TicketDetail, TicketStatus};
 use pty_manager::{ClaudeCodeRunner, CodexRunner, CopilotRunner, GeminiRunner, OpenCodeRunner, PtyManager};
 use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
@@ -33,6 +33,10 @@ fn main() {
             fetch_tickets,
             get_ticket_detail,
             fetch_sprints,
+            sprint_management_supported,
+            create_sprint,
+            update_sprint,
+            delete_sprint,
             restore_sessions,
             render_branch,
             spawn_agent,
@@ -310,6 +314,45 @@ async fn list_repos() -> Result<Vec<String>, String> {
 async fn fetch_sprints() -> Result<Vec<Sprint>, String> {
     let provider = resolve_provider(&repo_root());
     TicketProvider::fetch_sprints(&provider).map_err(|e| e.to_string())
+}
+
+/// True when sprints can be fully managed (edit/delete) through HoldPoint.
+#[tauri::command]
+async fn sprint_management_supported() -> Result<bool, String> {
+    let provider = resolve_provider(&repo_root());
+    Ok(TicketProvider::sprint_management_supported(&provider))
+}
+
+/// Create a sprint on the configured provider.
+#[tauri::command]
+async fn create_sprint(
+    name: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: Option<String>,
+) -> Result<Sprint, String> {
+    let provider = resolve_provider(&repo_root());
+    let state = match state.as_deref() {
+        Some("future") => SprintState::Future,
+        Some("closed") => SprintState::Closed,
+        _ => SprintState::Active,
+    };
+    let draft = SprintDraft { name, state, start_date, end_date };
+    TicketProvider::create_sprint(&provider, &draft).map_err(|e| e.to_string())
+}
+
+/// Update an existing sprint (matched by id) — local markdown only.
+#[tauri::command]
+async fn update_sprint(sprint: Sprint) -> Result<(), String> {
+    let provider = resolve_provider(&repo_root());
+    TicketProvider::update_sprint(&provider, &sprint).map_err(|e| e.to_string())
+}
+
+/// Delete a sprint by id — local markdown only.
+#[tauri::command]
+async fn delete_sprint(id: String) -> Result<(), String> {
+    let provider = resolve_provider(&repo_root());
+    TicketProvider::delete_sprint(&provider, &id).map_err(|e| e.to_string())
 }
 
 /// Create a new ticket on the configured provider.

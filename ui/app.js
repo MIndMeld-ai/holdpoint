@@ -36,6 +36,17 @@ const newTicketComponents = el('new-ticket-components');
 const newTicketCli = el('new-ticket-cli');
 const agentSelect = el('agent-select');
 
+// Sprint management
+const manageSprintsBtn = el('manage-sprints-btn');
+const sprintsModal = el('sprints-modal');
+const sprintManageList = el('sprint-manage-list');
+const sprintFormHeading = el('sprint-form-heading');
+const sprintNameInput = el('sprint-name-input');
+const sprintStartInput = el('sprint-start');
+const sprintEndInput = el('sprint-end');
+const sprintStateSelect = el('sprint-state');
+const sprintSaveBtn = el('sprint-save-btn');
+
 const AGENT_LABELS = {
   claude: 'Claude Code',
   codex: 'Codex CLI',
@@ -147,6 +158,8 @@ const MOCK_TICKETS = [
 let tickets = [];
 let sprints = [];
 let selectedSprintId = null; // null = all tickets
+let sprintsEditable = false;  // full CRUD only on the local provider
+let editingSprintId = null;    // sprint form: null = creating
 let selectedId = null;
 let selectedSessionId = null;
 let liveSessionId = null;
@@ -187,13 +200,25 @@ async function loadSprints() {
       console.warn('fetch_sprints failed', e);
       sprints = [];
     }
+    try {
+      sprintsEditable = await invoke('sprint_management_supported');
+    } catch (e) {
+      sprintsEditable = false;
+    }
   } else {
-    sprints = [];
+    // Fallback (non-Tauri) behaves like local mode; keep any sprints added
+    // in this session so the mock CRUD flow works.
+    sprintsEditable = true;
   }
   // Default the selection to the active sprint (per user: "current sprint is default").
-  const active = sprints.find((s) => s.state === 'active');
-  selectedSprintId = active ? active.id : null;
+  const stillThere = sprints.some((s) => s.id === selectedSprintId);
+  if (!stillThere) {
+    const active = sprints.find((s) => s.state === 'active');
+    selectedSprintId = active ? active.id : null;
+  }
   renderSprintSelect();
+  renderTickets();
+  renderSprint();
 }
 
 function renderSprintSelect() {
@@ -225,6 +250,164 @@ function formatSprintDates(sprint) {
 function sprintFiltered(all) {
   if (!selectedSprintId) return all;
   return all.filter((t) => !t.sprint || t.sprint === selectedSprintId);
+}
+
+// ------------------------------------------------------- sprint management
+
+const SPRINT_STATE_LABELS = { active: 'Active', future: 'Upcoming', closed: 'Closed' };
+
+function openSprintsModal() {
+  resetSprintForm();
+  renderSprintManageList();
+  sprintsModal.hidden = false;
+  sprintNameInput.focus();
+}
+
+function closeSprintsModal() {
+  sprintsModal.hidden = true;
+}
+
+function resetSprintForm() {
+  editingSprintId = null;
+  sprintFormHeading.textContent = 'NEW SPRINT';
+  sprintSaveBtn.textContent = 'Add sprint';
+  sprintNameInput.value = '';
+  sprintStartInput.value = '';
+  sprintEndInput.value = '';
+  sprintStateSelect.value = 'active';
+}
+
+function renderSprintManageList(message) {
+  if (!sprintManageList) return;
+  if (message) {
+    sprintManageList.innerHTML = `<li class="sprints-empty">${escapeHtml(message)}</li>`;
+    return;
+  }
+  if (!sprints.length) {
+    sprintManageList.innerHTML = '<li class="sprints-empty">No sprints yet.</li>';
+    return;
+  }
+  const canEdit = sprintsEditable;
+  sprintManageList.innerHTML = sprints.map((s) => `
+    <li class="sprint-manage-row" data-id="${escapeHtml(s.id)}">
+      <span class="sprint-manage-name">${escapeHtml(s.name)}</span>
+      <span class="sprint-state-badge ${s.state}">${SPRINT_STATE_LABELS[s.state] || s.state}</span>
+      <span class="sprint-manage-dates">${escapeHtml(formatSprintDates(s))}</span>
+      ${canEdit ? `
+        <button class="mini-btn edit" title="Edit">✎</button>
+        <button class="mini-btn danger delete" title="Delete">✕</button>
+      ` : ''}
+    </li>
+  `).join('');
+  if (canEdit) {
+    sprintManageList.querySelectorAll('.mini-btn.edit').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('.sprint-manage-row');
+        editSprint(row.dataset.id);
+      });
+    });
+    sprintManageList.querySelectorAll('.mini-btn.delete').forEach((btn) => {
+      btn.addEventListener('click', () => deleteSprintArmed(btn));
+    });
+  }
+}
+
+function editSprint(id) {
+  const s = sprints.find((x) => x.id === id);
+  if (!s) return;
+  editingSprintId = id;
+  sprintFormHeading.textContent = `EDIT · ${s.name}`;
+  sprintSaveBtn.textContent = 'Save changes';
+  sprintNameInput.value = s.name;
+  sprintStartInput.value = s.start_date ? String(s.start_date).slice(0, 10) : '';
+  sprintEndInput.value = s.end_date ? String(s.end_date).slice(0, 10) : '';
+  sprintStateSelect.value = s.state || 'active';
+  sprintNameInput.focus();
+}
+
+/** Two-click delete: first click arms the button, second click removes. */
+function deleteSprintArmed(btn) {
+  if (btn.classList.contains('armed')) {
+    const row = btn.closest('.sprint-manage-row');
+    doDeleteSprint(row.dataset.id);
+    return;
+  }
+  btn.classList.add('armed');
+  btn.textContent = 'Sure?';
+  setTimeout(() => {
+    btn.classList.remove('armed');
+    btn.textContent = '✕';
+  }, 2500);
+}
+
+async function doDeleteSprint(id) {
+  if (hasTauri()) {
+    try {
+      await invoke('delete_sprint', { id });
+    } catch (e) {
+      console.warn('delete_sprint failed', e);
+      renderSprintManageList(`Delete failed: ${e}`);
+      return;
+    }
+  } else {
+    sprints = sprints.filter((s) => s.id !== id);
+  }
+  await loadSprints();
+  renderSprintManageList();
+}
+
+async function saveSprint() {
+  const name = sprintNameInput.value.trim();
+  if (!name) return;
+  const startDate = sprintStartInput.value || null;
+  const endDate = sprintEndInput.value || null;
+  const state = sprintStateSelect.value;
+
+  if (editingSprintId) {
+    const sprint = {
+      id: editingSprintId,
+      name,
+      state,
+      start_date: startDate,
+      end_date: endDate
+    };
+    if (hasTauri()) {
+      try {
+        await invoke('update_sprint', { sprint });
+      } catch (e) {
+        console.warn('update_sprint failed', e);
+        renderSprintManageList(`Update failed: ${e}`);
+        return;
+      }
+    }
+  } else {
+    if (hasTauri()) {
+      try {
+        await invoke('create_sprint', {
+          name,
+          start_date: startDate,
+          end_date: endDate,
+          state
+        });
+      } catch (e) {
+        console.warn('create_sprint failed', e);
+        renderSprintManageList(`Create failed: ${e}`);
+        return;
+      }
+    } else {
+      sprints.push({
+        id: 'sprint-' + (sprints.length + 1),
+        name,
+        state,
+        start_date: startDate,
+        end_date: endDate
+      });
+    }
+  }
+  resetSprintForm();
+  await loadSprints();
+  renderSprintManageList();
+  sprintNameInput.focus();
 }
 
 function seedMeta() {
@@ -742,6 +925,13 @@ if (sprintSelect) {
     renderSprint();
   });
 }
+
+// Sprint management modal.
+if (manageSprintsBtn) manageSprintsBtn.addEventListener('click', openSprintsModal);
+if (sprintSaveBtn) sprintSaveBtn.addEventListener('click', saveSprint);
+el('sprints-close').addEventListener('click', closeSprintsModal);
+sprintsModal.addEventListener('click', (e) => { if (e.target === sprintsModal) closeSprintsModal(); });
+sprintNameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveSprint(); });
 
 // Changing the composer CLI stores it as this ticket's preferred agent.
 if (agentSelect) {

@@ -25,7 +25,10 @@
       <aside class="sidebar">
         <div class="sprint-section" id="sprint-section">
           <div class="label">CURRENT SPRINT</div>
-          <select class="sprint-select" id="sprint-select"></select>
+          <div class="sprint-row">
+            <select class="sprint-select" id="sprint-select"></select>
+            <button class="mini-btn" id="manage-sprints-btn" title="Manage sprints">✎</button>
+          </div>
           <div class="sprint-meta">
             <span id="sprint-dates">—</span>
             <span id="done-count">0 of 0 done</span>
@@ -113,6 +116,45 @@
       <div class="modal-actions">
         <button class="btn ghost" id="new-ticket-cancel">Cancel</button>
         <button class="btn amber" id="new-ticket-create">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sprints modal -->
+  <div class="modal-backdrop" id="sprints-modal" hidden>
+    <div class="modal sprints-modal">
+      <h3>Sprints</h3>
+      <ul id="sprint-manage-list" class="sprint-manage-list"></ul>
+      <div class="sprint-form">
+        <div class="label" id="sprint-form-heading">NEW SPRINT</div>
+        <input id="sprint-name-input" class="field" placeholder="Sprint name" autocomplete="off" />
+        <div class="modal-grid">
+          <div class="modal-field">
+            <div class="label">START</div>
+            <input id="sprint-start" type="date" class="field" />
+          </div>
+          <div class="modal-field">
+            <div class="label">END</div>
+            <input id="sprint-end" type="date" class="field" />
+          </div>
+        </div>
+        <div class="modal-grid">
+          <div class="modal-field">
+            <div class="label">STATE</div>
+            <select id="sprint-state" class="field">
+              <option value="active">Active</option>
+              <option value="future">Upcoming</option>
+              <option value="closed">Closed</option>
+            </select>
+          </div>
+          <div class="modal-field">
+            <div class="label">&nbsp;</div>
+            <button class="btn amber" id="sprint-save-btn">Add sprint</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="sprints-close">Done</button>
       </div>
     </div>
   </div>

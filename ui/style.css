@@ -154,8 +154,80 @@ html, body {
   background-repeat: no-repeat;
   padding-right: 28px;
 }
+.sprint-row { display: flex; gap: 6px; align-items: stretch; }
+.sprint-row .sprint-select { flex: 1 1 auto; min-width: 0; }
 .sprint-select:hover { border-color: var(--border-2); }
 .sprint-select option { background: var(--panel); color: var(--text); }
+
+/* Small square icon button (sprint manage, etc.) */
+.mini-btn {
+  flex: 0 0 auto;
+  width: 38px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.mini-btn:hover { border-color: var(--border-2); color: var(--text); }
+
+/* ---------------- Sprints modal ---------------- */
+.sprints-modal { width: 520px; }
+.sprint-manage-list {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.sprint-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.sprint-manage-row .sprint-manage-name {
+  flex: 1 1 auto;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sprint-manage-row .sprint-manage-dates {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sprint-state-badge {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.sprint-state-badge.active { background: rgba(46, 160, 67, 0.15); color: #3fb950; }
+.sprint-state-badge.future { background: rgba(65, 132, 228, 0.15); color: #58a6ff; }
+.sprint-state-badge.closed { background: rgba(139, 148, 158, 0.15); color: var(--muted); }
+.sprint-manage-row .mini-btn {
+  width: 28px;
+  height: 26px;
+  border-radius: 7px;
+  font-size: 11px;
+}
+.sprint-manage-row .mini-btn.danger:hover { border-color: #f85149; color: #f85149; }
+.sprint-manage-row .mini-btn.armed {
+  width: auto;
+  padding: 0 8px;
+  border-color: #f85149;
+  color: #f85149;
+  font-size: 10.5px;
+}
+.sprints-empty { padding: 14px 2px; font-size: 12.5px; color: var(--muted); }
+.sprint-form { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 2px; }
 
 .sprint-meta {
   display: flex;
