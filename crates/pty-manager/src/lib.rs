@@ -4,8 +4,90 @@
 //! via Tauri events, and parsing output chunks into normalized agent states.
 
 use holdpoint_core::{AgentRunner, AgentState, Ticket};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::io::{Read, Write};
 use std::path::Path;
+
+// ---------------------------------------------------------------------------
+// Real PTY process handling (portable-pty)
+// ---------------------------------------------------------------------------
+
+/// A running agent process attached to a PTY.
+pub struct LiveProcess {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+}
+
+impl LiveProcess {
+    /// Send raw bytes (e.g. user input or an approval) to the process stdin.
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.writer.write_all(data)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Terminate the child process.
+    pub fn kill(&mut self) -> Result<()> {
+        self.child.kill().ok();
+        Ok(())
+    }
+}
+
+/// Spawn `command` inside a new PTY whose working directory is `cwd`.
+///
+/// Output bytes are forwarded to `on_chunk` from a background reader thread.
+/// Returns a `LiveProcess` handle for writing input / killing.
+pub fn spawn_pty(
+    command: &[String],
+    cwd: &Path,
+    rows: u16,
+    cols: u16,
+    on_chunk: impl Fn(String) + Send + 'static,
+) -> Result<LiveProcess> {
+    if command.is_empty() {
+        anyhow::bail!("empty command");
+    }
+    let pty_system = portable_pty::native_pty_system();
+    let pair = pty_system
+        .openpty(portable_pty::PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("failed to open PTY")?;
+
+    let mut cmd = portable_pty::CommandBuilder::new(&command[0]);
+    for arg in &command[1..] {
+        cmd.arg(arg);
+    }
+    cmd.cwd(cwd);
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .with_context(|| format!("failed to spawn '{}'", command[0]))?;
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    on_chunk(text);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(LiveProcess { child, writer })
+}
 
 // ---------------------------------------------------------------------------
 // Agent runner implementations for common CLIs.
@@ -20,13 +102,17 @@ pub struct ClaudeCodeRunner;
 
 impl AgentRunner for ClaudeCodeRunner {
     fn build_command(&self, ticket: &Ticket, worktree_path: &Path) -> Vec<String> {
+        let prompt = format!(
+            "Work on ticket {}: {}. The repository worktree is {}.",
+            ticket.id,
+            ticket.title,
+            worktree_path.display()
+        );
         vec![
             "claude".into(),
             "--allowedTools".into(),
             "Edit,Write,Bash(git diff:*)".into(),
-            format!("--ticket-id={}", ticket.id),
-            format!("--ticket-title={}", ticket.title),
-            format!("--worktree-path={}", worktree_path.display()),
+            prompt,
         ]
     }
 
@@ -50,12 +136,13 @@ pub struct CodexRunner;
 
 impl AgentRunner for CodexRunner {
     fn build_command(&self, ticket: &Ticket, worktree_path: &Path) -> Vec<String> {
-        vec![
-            "codex".into(),
-            format!("--ticket-id={}", ticket.id),
-            format!("--ticket-title={}", ticket.title),
-            format!("--worktree-path={}", worktree_path.display()),
-        ]
+        let prompt = format!(
+            "Work on ticket {}: {}. The repository worktree is {}.",
+            ticket.id,
+            ticket.title,
+            worktree_path.display()
+        );
+        vec!["codex".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {
@@ -78,12 +165,13 @@ pub struct OpenCodeRunner;
 
 impl AgentRunner for OpenCodeRunner {
     fn build_command(&self, ticket: &Ticket, worktree_path: &Path) -> Vec<String> {
-        vec![
-            "opencode".into(),
-            format!("--ticket-id={}", ticket.id),
-            format!("--ticket-title={}", ticket.title),
-            format!("--worktree-path={}", worktree_path.display()),
-        ]
+        let prompt = format!(
+            "Work on ticket {}: {}. The repository worktree is {}.",
+            ticket.id,
+            ticket.title,
+            worktree_path.display()
+        );
+        vec!["opencode".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {

@@ -34,6 +34,7 @@ const MOCK_TICKETS = [
 let tickets = [];
 let selectedId = null;
 let selectedSessionId = null;
+let liveSessionId = null;
 let currentFilter = 'all';
 const sessionStates = {}; // session_id -> state
 const ticketMeta = {};     // ticket_id -> { agent, state }
@@ -285,6 +286,7 @@ async function spawnAndStream(t) {
   termLine('✓ Bootstrap: .env copied · node_modules linked · APP_PORT=4100', 'line-ok');
 
   // Spawn via Tauri if available
+  let spawnRes = null;
   if (hasTauri()) {
     try {
       const res = await invoke('spawn_agent', {
@@ -293,13 +295,30 @@ async function spawnAndStream(t) {
         agent,
         repos: t.repos || []
       });
+      spawnRes = res;
       selectedSessionId = res.session_id;
       sessionStates[res.session_id] = res.state;
       meta.state = res.state;
+      if (res.worktrees && res.worktrees.length) {
+        res.worktrees.forEach((w) => termLine(`✓ worktree ${w.repo}: ${w.path}`, 'line-ok'));
+      }
+      if (res.worktree_error) {
+        termLine(`! worktree: ${res.worktree_error}`, 'line-warn');
+      }
       renderTickets();
     } catch (e) {
       console.warn('spawn_agent failed', e);
     }
+  }
+
+  // Real PTY: output arrives via the `pty-output` event listener.
+  if (spawnRes && spawnRes.live) {
+    liveSessionId = spawnRes.session_id;
+    termLine(`› live PTY session started (${agent})`, 'line-ok');
+    return;
+  }
+  if (spawnRes && spawnRes.spawn_error) {
+    termLine(`! spawn failed: ${spawnRes.spawn_error} — showing simulated output`, 'line-warn');
   }
 
   const narrative = [
@@ -356,6 +375,17 @@ async function sendToAgent() {
   agentInputEl.value = '';
   termLine(`› ${text}`, 'line-bright');
   const meta = ticketMeta[selectedId] || { agent: 'claude', state: 'idle' };
+
+  // Live PTY: forward the message to the running process stdin.
+  if (hasTauri() && liveSessionId && liveSessionId === selectedSessionId) {
+    try {
+      await invoke('send_pty_input', { session_id: selectedSessionId, data: text + '\n' });
+      return;
+    } catch (e) {
+      console.warn('send_pty_input failed', e);
+    }
+  }
+
   if (hasTauri() && selectedSessionId) {
     try {
       const state = await invoke('stream_pty_output', {
@@ -377,6 +407,16 @@ async function sendToAgent() {
 
 async function approve() {
   if (!selectedId) return;
+  // Live PTY: send approval keystroke to the process.
+  if (hasTauri() && liveSessionId && liveSessionId === selectedSessionId) {
+    try {
+      await invoke('send_pty_input', { session_id: selectedSessionId, data: 'y\n' });
+      termLine('✓ approved — sent to process', 'line-ok');
+      return;
+    } catch (e) {
+      console.warn('approve send_pty_input failed', e);
+    }
+  }
   if (hasTauri() && selectedSessionId) {
     try {
       const state = await invoke('stream_pty_output', {
@@ -402,6 +442,7 @@ async function restartAgent() {
   const t = tickets.find((x) => x.id === selectedId);
   if (!t) return;
   termReset();
+  liveSessionId = null;
   ticketMeta[t.id].state = 'idle';
   renderTickets();
   await spawnAndStream(t);
@@ -418,6 +459,34 @@ function escapeHtml(str) {
 }
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// Append raw text (from a live PTY) to the terminal.
+function termAppend(text) {
+  const span = document.createElement('span');
+  span.textContent = text;
+  terminalEl.appendChild(span);
+  terminalEl.scrollTop = terminalEl.scrollHeight;
+}
+
+// Listen for real PTY output events emitted by the backend.
+async function setupPtyListener() {
+  if (!hasTauri() || !window.__TAURI__.event) return;
+  try {
+    await window.__TAURI__.event.listen('pty-output', (ev) => {
+      const payload = ev && ev.payload ? ev.payload : ev;
+      if (!payload) return;
+      if (payload.session_id && payload.session_id !== (liveSessionId || selectedSessionId)) return;
+      if (payload.chunk) termAppend(payload.chunk);
+      if (payload.state) {
+        const meta = ticketMeta[payload.session_id];
+        if (meta) meta.state = payload.state;
+        renderTickets();
+      }
+    });
+  } catch (e) {
+    console.warn('pty listener failed', e);
+  }
+}
 
 // ---------------------------------------------------------------- wiring
 
@@ -447,6 +516,7 @@ newTicketModal.addEventListener('click', (e) => { if (e.target === newTicketModa
 
 (async () => {
   renderTickets();
+  await setupPtyListener();
   await loadRepos();
   await loadTickets();
   await restoreSessions();

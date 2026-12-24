@@ -270,3 +270,118 @@ mod tests {
         assert!(cfg.copy_files.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Multi-repo worktrees
+// ---------------------------------------------------------------------------
+
+/// Compute the worktree directory for one repo of a ticket.
+/// Layout: `<worktrees_root>/<ticket_id>/<repo_name>`
+pub fn ticket_repo_worktree_path(worktrees_root: &Path, ticket_id: &str, repo: &str) -> PathBuf {
+    let repo_name = Path::new(repo)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("repo")
+        .to_string();
+    worktrees_root.join(ticket_id).join(repo_name)
+}
+
+/// Ensure a git worktree exists for `repo_path` at `worktree_path` on `branch`.
+///
+/// If the worktree directory already exists it is reused. If the branch already
+/// exists in the repo, it is checked out instead of creating a new one.
+pub fn ensure_repo_worktree(
+    repo_path: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base_branch: &str,
+) -> Result<PathBuf> {
+    if worktree_path.exists() {
+        return Ok(worktree_path.to_path_buf());
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    // First try: create a fresh branch off `base_branch`.
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["worktree", "add", "-b", branch])
+        .arg(worktree_path)
+        .arg(base_branch)
+        .status()
+        .with_context(|| format!("git worktree add failed for {}", repo_path.display()))?;
+    if status.success() {
+        return Ok(worktree_path.to_path_buf());
+    }
+
+    // Second try: branch already exists — check it out into the worktree.
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["worktree", "add"])
+        .arg(worktree_path)
+        .arg(branch)
+        .status()
+        .with_context(|| {
+            format!(
+                "git worktree add (existing branch) failed for {}",
+                repo_path.display()
+            )
+        })?;
+    if !status.success() {
+        anyhow::bail!(
+            "git worktree add failed for {} (branch {})",
+            repo_path.display(),
+            branch
+        );
+    }
+    Ok(worktree_path.to_path_buf())
+}
+
+/// Create worktrees for every local repo assigned to a ticket.
+///
+/// `repos` are paths relative to `repo_root` (or absolute).
+/// Returns `(repo_name, worktree_path)` pairs.
+pub fn create_ticket_worktrees(
+    repo_root: &Path,
+    ticket_id: &str,
+    repos: &[String],
+    branch: &str,
+    base_branch: &str,
+    worktrees_root: &Path,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for repo in repos {
+        let repo_path = if Path::new(repo).is_absolute() {
+            PathBuf::from(repo)
+        } else {
+            repo_root.join(repo)
+        };
+        let name = repo_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("repo")
+            .to_string();
+        let worktree_path = ticket_repo_worktree_path(worktrees_root, ticket_id, repo);
+        ensure_repo_worktree(&repo_path, &worktree_path, branch, base_branch)
+            .with_context(|| format!("failed creating worktree for repo {}", repo_path.display()))?;
+        out.push((name, worktree_path));
+    }
+    Ok(out)
+}
+
+/// Compute the absolute worktrees root from `repo_root` and the configured
+/// (possibly relative) `worktree_dir`.
+pub fn worktrees_root(repo_root: &Path, worktree_dir: &str) -> PathBuf {
+    let p = Path::new(worktree_dir);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    }
+}

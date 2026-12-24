@@ -11,18 +11,23 @@ use pty_manager::{ClaudeCodeRunner, CodexRunner, OpenCodeRunner, PtyManager};
 use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
 use storage::SessionStore;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tauri::Emitter;
 
 /// Shared app state managed by Tauri.
 struct AppState {
-    pty: Mutex<PtyManager>,
+    pty: Arc<Mutex<PtyManager>>,
+    /// Live PTY-backed agent processes by session id.
+    live: Mutex<HashMap<String, pty_manager::LiveProcess>>,
 }
 
 fn main() {
     tauri::Builder::default()
         .manage(AppState {
-            pty: Mutex::new(PtyManager::new()),
+            pty: Arc::new(Mutex::new(PtyManager::new())),
+            live: Mutex::new(HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             fetch_tickets,
@@ -36,6 +41,7 @@ fn main() {
             list_repos,
             create_ticket,
             set_ticket_repos,
+            send_pty_input,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -94,17 +100,46 @@ async fn get_ticket_detail(id: String) -> Result<Option<TicketDetail>, String> {
 
 /// Spawn an agent session for a ticket and register it in the PtyManager.
 ///
-/// Returns the session info including its initial state.
+/// Creates git worktrees for the assigned repos, launches the agent in a real
+/// PTY, and streams its output to the UI via `pty-output` events.
 #[tauri::command]
 async fn spawn_agent(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     ticket_id: String,
     ticket_title: String,
     agent: String,
     repos: Vec<String>,
 ) -> Result<serde_json::Value, String> {
+    let root = repo_root();
+    let cfg = worktree::load_config(&root).unwrap_or_default();
+    let branch = worktree::render_branch_template(&cfg.branch_template, &ticket_id, &ticket_title);
+    let wt_root = worktree::worktrees_root(&root, &cfg.worktree_dir);
+
+    // Create a git worktree per assigned repo (e.g. worktree/ticket-id/repo-name).
+    let mut created: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut worktree_error: Option<String> = None;
+    if !repos.is_empty() {
+        match worktree::create_ticket_worktrees(
+            &root,
+            &ticket_id,
+            &repos,
+            &branch,
+            &cfg.base_branch,
+            &wt_root,
+        ) {
+            Ok(list) => created = list,
+            Err(e) => worktree_error = Some(e.to_string()),
+        }
+    }
+
+    let working_dir = created
+        .first()
+        .map(|(_, p)| p.clone())
+        .unwrap_or_else(|| root.clone());
+
     let ticket = Ticket {
-        id: ticket_id,
+        id: ticket_id.clone(),
         title: ticket_title,
         status: TicketStatus::ToDo,
         provider: ProviderKind::LocalMarkdown,
@@ -112,15 +147,88 @@ async fn spawn_agent(
         repos,
     };
     let runner = runner_for(&agent);
+    let command = runner.build_command(&ticket, &working_dir);
+
+    // Kill any previous live process for this ticket.
+    if let Ok(mut live) = state.live.lock() {
+        if let Some(mut old) = live.remove(&ticket_id) {
+            let _ = old.kill();
+        }
+    }
+
     let mut pty = state.pty.lock().map_err(|e| e.to_string())?;
     let session = pty
-        .spawn(runner.as_ref(), &ticket, Path::new("."))
+        .spawn(runner.as_ref(), &ticket, &working_dir)
         .map_err(|e| e.to_string())?;
+    drop(pty);
+
+    // Launch the real PTY process and stream its output via Tauri events.
+    let pty_arc = state.pty.clone();
+    let sid = session.session_id.clone();
+    let agent_name = agent.clone();
+    let app_handle = app.clone();
+    let spawn_result = pty_manager::spawn_pty(&command, &working_dir, 24, 80, move |chunk| {
+        let runner = runner_for(&agent_name);
+        let new_state = {
+            let mut p = pty_arc.lock().unwrap();
+            p.ingest_output(&sid, runner.as_ref(), &chunk)
+        };
+        let state_str = match new_state {
+            AgentState::NeedsApproval => "needs_approval",
+            AgentState::Running => "running",
+            AgentState::Idle => "idle",
+        };
+        let _ = app_handle.emit(
+            "pty-output",
+            serde_json::json!({
+                "session_id": sid,
+                "chunk": chunk,
+                "state": state_str,
+            }),
+        );
+    });
+
+    let (live, spawn_error) = match spawn_result {
+        Ok(proc) => {
+            state
+                .live
+                .lock()
+                .map_err(|e| e.to_string())?
+                .insert(session.session_id.clone(), proc);
+            (true, None)
+        }
+        Err(e) => (false, Some(e.to_string())),
+    };
+
     Ok(serde_json::json!({
         "session_id": session.session_id,
         "ticket_id": session.ticket_id,
         "state": session.state,
+        "branch": branch,
+        "working_dir": working_dir.display().to_string(),
+        "command": command,
+        "live": live,
+        "spawn_error": spawn_error,
+        "worktrees": created.iter().map(|(name, path)| serde_json::json!({
+            "repo": name,
+            "path": path.display().to_string(),
+        })).collect::<Vec<_>>(),
+        "worktree_error": worktree_error,
     }))
+}
+
+/// Write data to a live PTY session (e.g. approval or composer input).
+#[tauri::command]
+async fn send_pty_input(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    let mut live = state.live.lock().map_err(|e| e.to_string())?;
+    match live.get_mut(&session_id) {
+        Some(proc) => proc.write(data.as_bytes()).map_err(|e| e.to_string()),
+        None => Err(format!("no live process for session {session_id}")),
+    }
 }
 
 /// Ingest a PTY output chunk for a session, update its state, and return

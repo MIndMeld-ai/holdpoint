@@ -9,6 +9,7 @@
     "devUrl": "http://localhost:1421"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "HoldPoint",
