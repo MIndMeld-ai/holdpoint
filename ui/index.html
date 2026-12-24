@@ -25,12 +25,9 @@
       <aside class="sidebar">
         <div class="sprint-section" id="sprint-section">
           <div class="label">CURRENT SPRINT</div>
-          <button class="sprint-select" id="sprint-select">
-            <span id="sprint-name">Sprint 24 · Auth rework</span>
-            <span class="chev">▾</span>
-          </button>
+          <select class="sprint-select" id="sprint-select"></select>
           <div class="sprint-meta">
-            <span>Dec 15 – Dec 29</span>
+            <span id="sprint-dates">—</span>
             <span id="done-count">0 of 0 done</span>
           </div>
           <div class="progress"><div class="progress-fill" id="progress-fill"></div></div>
@@ -85,6 +82,33 @@
       <h3 id="new-ticket-heading">New ticket</h3>
       <input id="new-ticket-title" class="field" placeholder="Title" autocomplete="off" />
       <textarea id="new-ticket-desc" class="field" rows="4" placeholder="Description"></textarea>
+      <div class="modal-grid">
+        <div class="modal-field" id="new-ticket-sprint-row">
+          <div class="label">SPRINT</div>
+          <select id="new-ticket-sprint" class="field"></select>
+        </div>
+        <div class="modal-field">
+          <div class="label">SIZING</div>
+          <select id="new-ticket-sizing" class="field">
+            <option value="">—</option>
+            <option value="XS">XS</option>
+            <option value="S">S</option>
+            <option value="M">M</option>
+            <option value="L">L</option>
+            <option value="XL">XL</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-grid">
+        <div class="modal-field">
+          <div class="label">COMPONENTS</div>
+          <input id="new-ticket-components" class="field" placeholder="auth, api" autocomplete="off" />
+        </div>
+        <div class="modal-field">
+          <div class="label">CLI AGENT</div>
+          <select id="new-ticket-cli" class="field"></select>
+        </div>
+      </div>
       <div class="modal-repos" id="new-ticket-repos"></div>
       <div class="modal-actions">
         <button class="btn ghost" id="new-ticket-cancel">Cancel</button>

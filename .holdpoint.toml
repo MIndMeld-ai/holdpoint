@@ -7,20 +7,32 @@ branch_template = "feat/{{ticket_key}}-{{slug}}"
 repos = ["."]
 
 [provider]
-# Supported: "local", "github", "jira", "linear"
+# Supported: "local", "github", "jira", "linear", "shortcut"
 type = "local"
 # Local markdown provider settings
 tickets_dir = "tickets"
 
 # GitHub Issues provider settings (used when type = "github")
+# Sprints map to GitHub milestones.
 # Requires: GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO env vars
 # github_owner = "your-org"
 # github_repo = "your-repo"
 
 # Jira provider settings (used when type = "jira")
 # Requires: JIRA_BASE_URL, JIRA_PROJECT_KEY, JIRA_EMAIL, JIRA_API_TOKEN env vars
+# Sprint listing requires a board id (env JIRA_BOARD_ID works too):
 # jira_base_url = "https://your-company.atlassian.net"
 # jira_project_key = "ENG"
+# jira_board_id = "42"
+
+# Linear provider settings (used when type = "linear")
+# Sprints map to Linear cycles.
+# Requires: LINEAR_API_TOKEN env var
+
+# Shortcut provider settings (used when type = "shortcut")
+# Sprints map to Shortcut iterations (group-scoped; first group is used,
+# or set SHORTCUT_GROUP_ID env var).
+# Requires: SHORTCUT_API_TOKEN env var
 
 # Linear provider settings (used when type = "linear")
 # Requires: LINEAR_API_TOKEN env var

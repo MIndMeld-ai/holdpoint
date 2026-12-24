@@ -23,6 +23,18 @@ pub struct Ticket {
     /// Local repo paths (names relative to the workspace root) the agent should work in.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// Sprint/iteration/milestone id this ticket belongs to (provider-specific).
+    #[serde(default)]
+    pub sprint: Option<String>,
+    /// T-shirt sizing or point estimate (e.g. "M", "XL", "3").
+    #[serde(default)]
+    pub sizing: Option<String>,
+    /// Components / labels / areas the ticket belongs to.
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// Preferred CLI agent for this ticket (e.g. "claude", "codex"), if chosen.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 impl Default for Ticket {
@@ -34,8 +46,71 @@ impl Default for Ticket {
             provider: ProviderKind::LocalMarkdown,
             url: None,
             repos: Vec::new(),
+            sprint: None,
+            sizing: None,
+            components: Vec::new(),
+            agent: None,
         }
     }
+}
+
+/// A sprint / iteration / milestone from a tracker.
+///
+/// Providers map their native concept onto this: Jira sprints, GitHub
+/// milestones, Linear cycles, Shortcut iterations, local `sprints.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sprint {
+    /// Provider-specific sprint id (Jira numeric id, GitHub milestone number,
+    /// Linear cycle id, Shortcut iteration id, local slug).
+    pub id: String,
+    /// Human-readable sprint name.
+    pub name: String,
+    /// Lifecycle state of the sprint.
+    pub state: SprintState,
+    /// ISO-8601 start date, when known.
+    #[serde(default)]
+    pub start_date: Option<String>,
+    /// ISO-8601 end date, when known.
+    #[serde(default)]
+    pub end_date: Option<String>,
+}
+
+impl Sprint {
+    /// True when this sprint is the one currently in flight.
+    pub fn is_active(&self) -> bool {
+        self.state == SprintState::Active
+    }
+}
+
+/// Sprint lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SprintState {
+    Active,
+    Future,
+    Closed,
+}
+
+/// Draft for a new ticket passed to `TicketProvider::create_ticket`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketDraft {
+    pub title: String,
+    pub description: String,
+    /// Sprint id to file the ticket under (provider-specific).
+    #[serde(default)]
+    pub sprint: Option<String>,
+    /// T-shirt sizing or point estimate.
+    #[serde(default)]
+    pub sizing: Option<String>,
+    /// Components / labels.
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// Local repos (persisted by the local markdown provider only).
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// Preferred CLI agent (persisted by the local markdown provider only).
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// Ticket status enumeration.
@@ -118,6 +193,19 @@ pub trait TicketProvider: Send + Sync + std::any::Any {
 
     /// Transition a ticket to a new status and return the updated ticket.
     fn transition_status(&self, id: &str, status: &str) -> Result<()>;
+
+    /// Fetch sprints/iterations/milestones from the provider.
+    /// Providers without a sprint concept return an empty list.
+    fn fetch_sprints(&self) -> Result<Vec<Sprint>> {
+        Ok(Vec::new())
+    }
+
+    /// Create a new ticket on the provider and return it.
+    /// Providers without write support return an error.
+    fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
+        let _ = draft;
+        Err(anyhow::anyhow!("create_ticket is not supported by this provider"))
+    }
 }
 
 /// Standardizes build-command generation and PTY output detection for any CLI agent.
@@ -142,5 +230,13 @@ impl TicketProvider for Box<dyn TicketProvider> {
 
     fn transition_status(&self, id: &str, status: &str) -> Result<()> {
         self.as_ref().transition_status(id, status)
+    }
+
+    fn fetch_sprints(&self) -> Result<Vec<Sprint>> {
+        self.as_ref().fetch_sprints()
+    }
+
+    fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
+        self.as_ref().create_ticket(draft)
     }
 }

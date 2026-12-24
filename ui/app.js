@@ -26,8 +26,14 @@ const settingTicketing = el('setting-ticketing');
 const settingVcs = el('setting-vcs');
 const settingCliPlatforms = el('setting-cli-platforms');
 const sprintSection = el('sprint-section');
-const sprintName = el('sprint-name');
+const sprintSelect = el('sprint-select');
+const sprintDatesEl = el('sprint-dates');
 const newTicketHeading = el('new-ticket-heading');
+const newTicketSprintRow = el('new-ticket-sprint-row');
+const newTicketSprint = el('new-ticket-sprint');
+const newTicketSizing = el('new-ticket-sizing');
+const newTicketComponents = el('new-ticket-components');
+const newTicketCli = el('new-ticket-cli');
 const agentSelect = el('agent-select');
 
 const AGENT_LABELS = {
@@ -36,13 +42,6 @@ const AGENT_LABELS = {
   gemini: 'Google Gemini',
   copilot: 'GitHub Copilot',
   opencode: 'OpenCode'
-};
-
-const PROVIDER_LABELS = {
-  jira: 'Jira',
-  shortcut: 'Shortcut',
-  linear: 'Linear',
-  github: 'GitHub Issues'
 };
 
 let availableRepos = [];
@@ -57,15 +56,13 @@ let settings = {
 function applyMode() {
   const solo = (settings.ticketing || 'local') === 'local';
   if (sprintSection) sprintSection.hidden = solo;
+  if (newTicketSprintRow) newTicketSprintRow.hidden = solo;
   if (addTicketBtn) addTicketBtn.textContent = solo ? '+ New task' : '+ Add ticket';
   if (newTicketHeading) newTicketHeading.textContent = solo ? 'New task' : 'New ticket';
   if (queueEmptyEl) {
     queueEmptyEl.innerHTML = solo
       ? '<p>No tasks yet.</p><p>Create your first task to get started.</p>'
       : '<p>No tickets found.</p><p>Add markdown tickets to <code>tickets/</code>.</p>';
-  }
-  if (!solo && sprintName) {
-    sprintName.textContent = `Sprint · ${PROVIDER_LABELS[settings.ticketing] || settings.ticketing}`;
   }
 }
 
@@ -132,7 +129,8 @@ async function saveSettings() {
   }
   renderAgentOptions();
   applyMode();
-  // Ticket provider may have changed — reload tickets from the new provider.
+  // Ticket provider may have changed — reload sprints + tickets from the new provider.
+  await loadSprints();
   await loadTickets();
   if (tickets.length) await selectTicket(tickets[0].id);
 }
@@ -147,6 +145,8 @@ const MOCK_TICKETS = [
 ];
 
 let tickets = [];
+let sprints = [];
+let selectedSprintId = null; // null = all tickets
 let selectedId = null;
 let selectedSessionId = null;
 let liveSessionId = null;
@@ -176,6 +176,57 @@ async function loadTickets() {
   renderSprint();
 }
 
+// ---------------------------------------------------------------- sprints
+
+async function loadSprints() {
+  if (hasTauri()) {
+    try {
+      const s = await invoke('fetch_sprints');
+      sprints = Array.isArray(s) ? s : [];
+    } catch (e) {
+      console.warn('fetch_sprints failed', e);
+      sprints = [];
+    }
+  } else {
+    sprints = [];
+  }
+  // Default the selection to the active sprint (per user: "current sprint is default").
+  const active = sprints.find((s) => s.state === 'active');
+  selectedSprintId = active ? active.id : null;
+  renderSprintSelect();
+}
+
+function renderSprintSelect() {
+  if (!sprintSelect) return;
+  const options = ['<option value="">All tickets</option>']
+    .concat(sprints.map((s) => {
+      const state = s.state === 'active' ? '' : (s.state === 'future' ? ' · upcoming' : ' · closed');
+      return `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}${state}</option>`;
+    }));
+  sprintSelect.innerHTML = options.join('');
+  sprintSelect.value = selectedSprintId || '';
+}
+
+function formatSprintDates(sprint) {
+  const fmt = (d) => {
+    if (!d) return null;
+    const dt = new Date(String(d).length === 10 ? d + 'T00:00:00' : d);
+    if (isNaN(dt)) return null;
+    return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  };
+  const start = sprint ? fmt(sprint.start_date) : null;
+  const end = sprint ? fmt(sprint.end_date) : null;
+  if (start && end) return `${start} – ${end}`;
+  if (end) return `ends ${end}`;
+  return '—';
+}
+
+/** Tickets visible under the current sprint selection (unassigned tickets stay visible). */
+function sprintFiltered(all) {
+  if (!selectedSprintId) return all;
+  return all.filter((t) => !t.sprint || t.sprint === selectedSprintId);
+}
+
 function seedMeta() {
   const agents = (settings.cli_platforms && settings.cli_platforms.length)
     ? settings.cli_platforms
@@ -183,7 +234,8 @@ function seedMeta() {
   tickets.forEach((t, i) => {
     if (!ticketMeta[t.id]) {
       ticketMeta[t.id] = {
-        agent: agents[i % agents.length],
+        // A ticket's stored CLI choice wins; otherwise cycle the enabled platforms.
+        agent: t.agent || agents[i % agents.length],
         state: 'idle'
       };
     }
@@ -221,14 +273,17 @@ function holdingCount() {
 // ---------------------------------------------------------------- render
 
 function renderSprint() {
-  const total = tickets.length;
-  const done = tickets.filter((t) => (t.status || '').toLowerCase() === 'done').length;
+  const sprint = sprints.find((s) => s.id === selectedSprintId) || null;
+  if (sprintDatesEl) sprintDatesEl.textContent = formatSprintDates(sprint);
+  const inSprint = sprintFiltered(tickets);
+  const total = inSprint.length;
+  const done = inSprint.filter((t) => (t.status || '').toLowerCase() === 'done').length;
   doneCountEl.textContent = `${done} of ${total} done`;
   progressFillEl.style.width = total ? `${Math.round((done / total) * 100)}%` : '0%';
 }
 
 function renderTickets() {
-  const filtered = tickets.filter((t) => {
+  const filtered = sprintFiltered(tickets).filter((t) => {
     const st = (ticketMeta[t.id] || {}).state || 'idle';
     if (currentFilter === 'working') return st === 'running';
     if (currentFilter === 'needs') return st === 'needs_approval';
@@ -249,6 +304,7 @@ function renderTickets() {
         <div class="card-title">${escapeHtml(t.title)}</div>
         <div class="card-bottom">
           <span class="agent-chip">${meta.agent}</span>
+          ${t.sizing ? `<span class="size-chip">${escapeHtml(t.sizing)}</span>` : ''}
           <span class="state-label ${sd.cls}">${sd.label}</span>
         </div>
       </li>
@@ -337,6 +393,28 @@ async function toggleRepo(ticketId, repo) {
 function openNewTicketModal() {
   newTicketTitle.value = '';
   newTicketDesc.value = '';
+  newTicketComponents.value = '';
+  newTicketSizing.value = '';
+
+  // Sprint select: default to the current sprint selection.
+  if (newTicketSprint) {
+    newTicketSprint.innerHTML = ['<option value="">No sprint</option>']
+      .concat(sprints.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`))
+      .join('');
+    newTicketSprint.value = selectedSprintId || '';
+  }
+
+  // CLI select: enabled platforms (multi-CLI users choose per ticket).
+  if (newTicketCli) {
+    const platforms = (settings.cli_platforms && settings.cli_platforms.length)
+      ? settings.cli_platforms
+      : ['claude'];
+    newTicketCli.innerHTML = ['<option value="">Default</option>']
+      .concat(platforms.map((p) => `<option value="${p}">${AGENT_LABELS[p] || p}</option>`))
+      .join('');
+    if (agentSelect && agentSelect.value) newTicketCli.value = agentSelect.value;
+  }
+
   newTicketRepos.innerHTML = availableRepos.map((r) =>
     `<label class="repo-chip on" data-repo="${escapeHtml(r)}"><span class="tick">✓</span>${escapeHtml(r)}</label>`
   ).join('');
@@ -356,22 +434,38 @@ async function createNewTicket() {
   if (!title) return;
   const desc = newTicketDesc.value.trim();
   const repos = Array.from(newTicketRepos.querySelectorAll('.repo-chip.on')).map((c) => c.dataset.repo);
+  const components = newTicketComponents.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const sizing = newTicketSizing.value || null;
+  const sprint = (newTicketSprint && newTicketSprint.value) || null;
+  const agent = (newTicketCli && newTicketCli.value) || null;
 
   if (hasTauri()) {
     try {
-      const created = await invoke('create_ticket', { title, description: desc, repos });
+      const created = await invoke('create_ticket', {
+        title,
+        description: desc,
+        repos,
+        components,
+        sizing,
+        sprint,
+        agent
+      });
       newTicketModal.hidden = true;
       await loadTickets();
       await selectTicket(created.id);
       return;
     } catch (e) {
       console.warn('create_ticket failed', e);
+      termLine(`! create ticket failed: ${e}`, 'line-warn');
     }
   }
   // Fallback (non-Tauri)
   newTicketModal.hidden = true;
   const id = 'LOCAL-' + String(tickets.length + 1).padStart(3, '0');
-  tickets.unshift({ id, title, status: 'to_do', provider: 'localmarkdown', repos });
+  tickets.unshift({ id, title, status: 'to_do', provider: 'localmarkdown', repos, sprint, sizing, components, agent });
   seedMeta();
   renderTickets();
   await selectTicket(id);
@@ -382,6 +476,15 @@ async function selectTicket(id) {
   selectedSessionId = null;
   const t = tickets.find((x) => x.id === id);
   if (!t) return;
+
+  // A ticket's stored CLI choice drives the composer selector.
+  if (agentSelect && t.agent) {
+    if (Array.from(agentSelect.options).some((o) => o.value === t.agent)) {
+      agentSelect.value = t.agent;
+    }
+  }
+  const meta = ticketMeta[t.id];
+  if (meta && t.agent) meta.agent = t.agent;
 
   ticketTitleEl.textContent = `${t.id} · ${t.title}`;
   ticketPathEl.textContent = `../.holdpoint-worktrees/feat/${t.id}-${slugify(t.title)}`;
@@ -631,6 +734,34 @@ el('new-ticket-create').addEventListener('click', createNewTicket);
 newTicketTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter') createNewTicket(); });
 newTicketModal.addEventListener('click', (e) => { if (e.target === newTicketModal) closeNewTicketModal(); });
 
+// Sprint selection filters the ticket queue; dates/progress update live.
+if (sprintSelect) {
+  sprintSelect.addEventListener('change', () => {
+    selectedSprintId = sprintSelect.value || null;
+    renderTickets();
+    renderSprint();
+  });
+}
+
+// Changing the composer CLI stores it as this ticket's preferred agent.
+if (agentSelect) {
+  agentSelect.addEventListener('change', async () => {
+    if (!selectedId || !agentSelect.value) return;
+    const t = tickets.find((x) => x.id === selectedId);
+    if (t) t.agent = agentSelect.value;
+    const meta = ticketMeta[selectedId];
+    if (meta) meta.agent = agentSelect.value;
+    if (hasTauri()) {
+      try {
+        await invoke('set_ticket_agent', { id: selectedId, agent: agentSelect.value });
+      } catch (e) {
+        console.warn('set_ticket_agent failed', e);
+      }
+    }
+    renderTickets();
+  });
+}
+
 settingsBtn.addEventListener('click', openSettingsModal);
 el('settings-cancel').addEventListener('click', closeSettingsModal);
 el('settings-save').addEventListener('click', saveSettings);
@@ -650,6 +781,7 @@ settingCliPlatforms.addEventListener('click', (e) => {
   await loadRepos();
   await loadSettings();
   applyMode();
+  await loadSprints();
   await loadTickets();
   await restoreSessions();
   if (tickets.length) {

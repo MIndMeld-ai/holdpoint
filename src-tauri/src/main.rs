@@ -6,7 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Ticket, TicketProvider, TicketDetail, TicketStatus};
+use holdpoint_core::{AgentRunner, AgentState, ProviderKind, Sprint, Ticket, TicketDraft, TicketProvider, TicketDetail, TicketStatus};
 use pty_manager::{ClaudeCodeRunner, CodexRunner, CopilotRunner, GeminiRunner, OpenCodeRunner, PtyManager};
 use providers::{create_provider, LocalMarkdownProvider};
 use worktree::render_branch_template;
@@ -32,6 +32,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             fetch_tickets,
             get_ticket_detail,
+            fetch_sprints,
             restore_sessions,
             render_branch,
             spawn_agent,
@@ -41,6 +42,7 @@ fn main() {
             list_repos,
             create_ticket,
             set_ticket_repos,
+            set_ticket_agent,
             send_pty_input,
             get_settings,
             save_settings,
@@ -149,6 +151,7 @@ async fn spawn_agent(
         provider: ProviderKind::LocalMarkdown,
         url: None,
         repos,
+        ..Ticket::default()
     };
     let runner = runner_for(&agent);
     let command = runner.build_command(&ticket, &working_dir);
@@ -302,15 +305,39 @@ async fn list_repos() -> Result<Vec<String>, String> {
     Ok(repos)
 }
 
-/// Create a new local markdown ticket.
+/// Fetch sprints/iterations/milestones from the configured provider.
+#[tauri::command]
+async fn fetch_sprints() -> Result<Vec<Sprint>, String> {
+    let provider = resolve_provider(&repo_root());
+    TicketProvider::fetch_sprints(&provider).map_err(|e| e.to_string())
+}
+
+/// Create a new ticket on the configured provider.
+///
+/// Local markdown tickets persist all fields as metadata; enterprise
+/// providers map what they support (sprint/milestone, components/labels,
+/// sizing/estimate).
 #[tauri::command]
 async fn create_ticket(
     title: String,
     description: String,
     repos: Vec<String>,
+    components: Vec<String>,
+    sizing: Option<String>,
+    sprint: Option<String>,
+    agent: Option<String>,
 ) -> Result<Ticket, String> {
-    let dir = providers::resolve_tickets_dir(&repo_root());
-    providers::create_local_ticket(&dir, &title, &description, &repos).map_err(|e| e.to_string())
+    let provider = resolve_provider(&repo_root());
+    let draft = TicketDraft {
+        title,
+        description,
+        sprint,
+        sizing,
+        components,
+        repos,
+        agent,
+    };
+    TicketProvider::create_ticket(&provider, &draft).map_err(|e| e.to_string())
 }
 
 /// Assign repos to a local markdown ticket by updating its `repos:` metadata line.
@@ -318,6 +345,13 @@ async fn create_ticket(
 async fn set_ticket_repos(id: String, repos: Vec<String>) -> Result<(), String> {
     let dir = providers::resolve_tickets_dir(&repo_root());
     providers::set_local_ticket_repos(&dir, &id, &repos).map_err(|e| e.to_string())
+}
+
+/// Set the preferred CLI agent on a ticket (persisted for local markdown tickets).
+#[tauri::command]
+async fn set_ticket_agent(id: String, agent: String) -> Result<(), String> {
+    let dir = providers::resolve_tickets_dir(&repo_root());
+    providers::set_local_ticket_agent(&dir, &id, &agent).map_err(|e| e.to_string())
 }
 
 /// Restore persisted sessions from SQLite.
