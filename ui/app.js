@@ -25,6 +25,10 @@ const settingsModal = el('settings-modal');
 const settingTicketing = el('setting-ticketing');
 const settingVcs = el('setting-vcs');
 const settingCliPlatforms = el('setting-cli-platforms');
+const sprintSection = el('sprint-section');
+const sprintName = el('sprint-name');
+const newTicketHeading = el('new-ticket-heading');
+const agentSelect = el('agent-select');
 
 const AGENT_LABELS = {
   claude: 'Claude Code',
@@ -34,6 +38,13 @@ const AGENT_LABELS = {
   opencode: 'OpenCode'
 };
 
+const PROVIDER_LABELS = {
+  jira: 'Jira',
+  shortcut: 'Shortcut',
+  linear: 'Linear',
+  github: 'GitHub Issues'
+};
+
 let availableRepos = [];
 let settings = {
   ticketing: 'local',
@@ -41,8 +52,26 @@ let settings = {
   cli_platforms: ['claude', 'codex', 'opencode']
 };
 
+// Solo (local markdown) vs. enterprise (tracked provider) changes the sidebar:
+// no sprint section, and "task" wording instead of "ticket".
+function applyMode() {
+  const solo = (settings.ticketing || 'local') === 'local';
+  if (sprintSection) sprintSection.hidden = solo;
+  if (addTicketBtn) addTicketBtn.textContent = solo ? '+ New task' : '+ Add ticket';
+  if (newTicketHeading) newTicketHeading.textContent = solo ? 'New task' : 'New ticket';
+  if (queueEmptyEl) {
+    queueEmptyEl.innerHTML = solo
+      ? '<p>No tasks yet.</p><p>Create your first task to get started.</p>'
+      : '<p>No tickets found.</p><p>Add markdown tickets to <code>tickets/</code>.</p>';
+  }
+  if (!solo && sprintName) {
+    sprintName.textContent = `Sprint · ${PROVIDER_LABELS[settings.ticketing] || settings.ticketing}`;
+  }
+}
+
 // Rebuild the agent dropdown to only show enabled CLI platforms.
 function renderAgentOptions() {
+  if (!agentSelect) return;
   const platforms = (settings.cli_platforms && settings.cli_platforms.length)
     ? settings.cli_platforms
     : ['claude'];
@@ -64,6 +93,7 @@ async function loadSettings() {
     }
   }
   renderAgentOptions();
+  applyMode();
 }
 
 function openSettingsModal() {
@@ -92,6 +122,7 @@ async function saveSettings() {
     version_control: settingVcs.value,
     cli_platforms: platforms
   };
+  settingsModal.hidden = true;
   if (hasTauri()) {
     try {
       await invoke('save_settings', { settings });
@@ -100,7 +131,7 @@ async function saveSettings() {
     }
   }
   renderAgentOptions();
-  settingsModal.hidden = true;
+  applyMode();
   // Ticket provider may have changed — reload tickets from the new provider.
   await loadTickets();
   if (tickets.length) await selectTicket(tickets[0].id);
@@ -146,11 +177,13 @@ async function loadTickets() {
 }
 
 function seedMeta() {
-  const agents = ['claude', 'codex', 'opencode'];
+  const agents = (settings.cli_platforms && settings.cli_platforms.length)
+    ? settings.cli_platforms
+    : ['claude'];
   tickets.forEach((t, i) => {
     if (!ticketMeta[t.id]) {
       ticketMeta[t.id] = {
-        agent: (t.provider === 'github' || t.provider === 'linear') ? agents[i % agents.length] : agents[i % agents.length],
+        agent: agents[i % agents.length],
         state: 'idle'
       };
     }
@@ -362,7 +395,9 @@ async function selectTicket(id) {
 
 async function spawnAndStream(t) {
   const meta = ticketMeta[t.id] || (ticketMeta[t.id] = { agent: 'claude', state: 'idle' });
-  const agent = meta.agent;
+  // The composer dropdown decides which enabled CLI runs this ticket.
+  const agent = (agentSelect && agentSelect.value) || meta.agent;
+  meta.agent = agent;
 
   termLine(`$ ${agent} --allowedTools "Edit,Write,Bash(git diff:*)"`, 'line-muted');
   termLine(`Reading ticket ${t.id} from ${(t.provider || 'local').replace('localmarkdown', 'markdown')}…`, 'line-bright');
@@ -614,6 +649,7 @@ settingCliPlatforms.addEventListener('click', (e) => {
   await setupPtyListener();
   await loadRepos();
   await loadSettings();
+  applyMode();
   await loadTickets();
   await restoreSessions();
   if (tickets.length) {

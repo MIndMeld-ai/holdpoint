@@ -23,10 +23,10 @@
     <div class="body">
       <!-- Left sidebar: sprint + ticket queue -->
       <aside class="sidebar">
-        <div class="sprint-section">
+        <div class="sprint-section" id="sprint-section">
           <div class="label">CURRENT SPRINT</div>
           <button class="sprint-select" id="sprint-select">
-            <span>Sprint 24 · Auth rework</span>
+            <span id="sprint-name">Sprint 24 · Auth rework</span>
             <span class="chev">▾</span>
           </button>
           <div class="sprint-meta">
@@ -72,6 +72,7 @@
         </div>
 
         <div class="composer">
+          <select id="agent-select" class="agent-select" title="CLI agent"></select>
           <span class="prompt">›</span>
           <input id="agent-input" type="text" placeholder="Send to agent…" autocomplete="off" />
         </div>
@@ -81,7 +82,7 @@
   <!-- New ticket modal -->
   <div class="modal-backdrop" id="new-ticket-modal" hidden>
     <div class="modal">
-      <h3>New ticket</h3>
+      <h3 id="new-ticket-heading">New ticket</h3>
       <input id="new-ticket-title" class="field" placeholder="Title" autocomplete="off" />
       <textarea id="new-ticket-desc" class="field" rows="4" placeholder="Description"></textarea>
       <div class="modal-repos" id="new-ticket-repos"></div>

@@ -363,6 +363,20 @@ html, body {
   background: var(--panel);
 }
 .composer .prompt { color: var(--amber); font-family: ui-monospace, monospace; font-size: 15px; }
+.agent-select {
+  flex: 0 0 auto;
+  background: var(--bg-2, #1b2129);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+  border-radius: 7px;
+  font-size: 12px;
+  font-family: inherit;
+  padding: 5px 8px;
+  outline: none;
+  cursor: pointer;
+  max-width: 150px;
+}
+.agent-select:hover { border-color: var(--amber); }
 .composer input {
   flex: 1 1 auto;
   background: transparent;
