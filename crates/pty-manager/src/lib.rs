@@ -33,6 +33,26 @@ impl LiveProcess {
     }
 }
 
+/// PATH entries that commonly hold dev CLIs (npm globals, homebrew, cargo,
+/// user-local installs). A GUI-launched app inherits a minimal PATH, so
+/// spawned agents (`claude`, `codex`, …) would not be found without this.
+fn extended_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let extra = [
+        format!("{home}/.local/bin"),
+        format!("{home}/bin"),
+        format!("{home}/.npm-global/bin"),
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+    ];
+    let base = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = extra.to_vec();
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    parts.join(":")
+}
+
 /// Spawn `command` inside a new PTY whose working directory is `cwd`.
 ///
 /// Output bytes are forwarded to `on_chunk` from a background reader thread.
@@ -62,6 +82,7 @@ pub fn spawn_pty(
         cmd.arg(arg);
     }
     cmd.cwd(cwd);
+    cmd.env("PATH", extended_path());
 
     let child = pair
         .slave

@@ -83,6 +83,89 @@ fn resolve_provider(repo_root: &Path) -> Box<dyn TicketProvider> {
     }
 }
 
+/// Resolve the configured repos base folder (`[workspace].repos_dir`).
+///
+/// Env `HOLDPOINT_REPOS_DIR` overrides config; relative paths resolve
+/// against the repo root. Returns None when unconfigured.
+fn resolve_repos_dir(root: &Path) -> Option<std::path::PathBuf> {
+    let dir = match std::env::var("HOLDPOINT_REPOS_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => {
+            let raw = std::fs::read_to_string(root.join(".holdpoint.toml")).unwrap_or_default();
+            let v: toml::Value = raw.parse().unwrap_or(toml::Value::Table(Default::default()));
+            v.get("workspace")?
+                .get("repos_dir")?
+                .as_str()?
+                .to_string()
+        }
+    };
+    let p = Path::new(&dir);
+    Some(if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
+}
+
+/// Scan a repos base folder for local git clones (immediate subdirectories
+/// containing a `.git`). Returns repo names, sorted.
+fn scan_repos_dir(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return names,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join(".git").exists() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Resolve repo names (as stored on tickets) to absolute repo paths.
+///
+/// `"."` maps to the repo root (backward compat); absolute names pass
+/// through; otherwise names resolve against the repos folder when
+/// configured, or the repo root.
+fn resolve_repo_paths(root: &Path, repos: &[String]) -> Vec<String> {
+    let base = resolve_repos_dir(root);
+    repos
+        .iter()
+        .map(|repo| {
+            if repo == "." {
+                return root.display().to_string();
+            }
+            let p = Path::new(repo);
+            if p.is_absolute() {
+                return repo.clone();
+            }
+            match &base {
+                Some(b) => b.join(repo).display().to_string(),
+                None => root.join(repo).display().to_string(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_repos_dir;
+
+    #[test]
+    fn scans_immediate_git_clones_only() {
+        let dir = std::env::temp_dir().join(format!("holdpoint-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo-a/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("repo-b/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("not-a-repo")).unwrap();
+        std::fs::create_dir_all(dir.join("repo-c/nested/.git")).unwrap(); // depth 2 — skipped
+        let names = scan_repos_dir(&dir);
+        assert_eq!(names, vec!["repo-a".to_string(), "repo-b".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Resolve the AgentRunner for a given agent name (from the UI agent selector).
 fn runner_for(agent: &str) -> Box<dyn AgentRunner> {
     match agent {
@@ -126,6 +209,10 @@ async fn spawn_agent(
     let branch = worktree::render_branch_template(&cfg.branch_template, &ticket_id, &ticket_title);
     let wt_root = worktree::worktrees_root(&root, &cfg.worktree_dir);
 
+    // Resolve repo names (from the ticket) to absolute clone paths, honoring
+    // the configured repos folder.
+    let repo_paths = resolve_repo_paths(&root, &repos);
+
     // Create a git worktree per assigned repo (e.g. worktree/ticket-id/repo-name).
     let mut created: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut worktree_error: Option<String> = None;
@@ -133,7 +220,7 @@ async fn spawn_agent(
         match worktree::create_ticket_worktrees(
             &root,
             &ticket_id,
-            &repos,
+            &repo_paths,
             &branch,
             &cfg.base_branch,
             &wt_root,
@@ -291,10 +378,20 @@ async fn transition_ticket(id: String, status: String) -> Result<(), String> {
 }
 
 /// List local repos available for ticket assignment.
-/// Read from `.holdpoint.toml` `[workspace].repos`.
+///
+/// When `[workspace].repos_dir` (a base folder of local clones) is
+/// configured, the folder is scanned for git repos and their names are
+/// returned. Otherwise the static `[workspace].repos` list is used.
 #[tauri::command]
 async fn list_repos() -> Result<Vec<String>, String> {
-    let cfg_path = repo_root().join(".holdpoint.toml");
+    let root = repo_root();
+    if let Some(dir) = resolve_repos_dir(&root) {
+        let scanned = scan_repos_dir(&dir);
+        if !scanned.is_empty() {
+            return Ok(scanned);
+        }
+    }
+    let cfg_path = root.join(".holdpoint.toml");
     let raw = match std::fs::read_to_string(&cfg_path) {
         Ok(r) => r,
         Err(_) => return Ok(vec![]),
@@ -457,12 +554,19 @@ async fn get_settings() -> Result<serde_json::Value, String> {
         .and_then(|x| x.get("solo_sprints"))
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    let repos_dir = v
+        .get("workspace")
+        .and_then(|x| x.get("repos_dir"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
 
     Ok(serde_json::json!({
         "ticketing": ticketing,
         "version_control": version_control,
         "cli_platforms": cli_platforms,
         "solo_sprints": solo_sprints,
+        "repos_dir": repos_dir,
     }))
 }
 
@@ -492,6 +596,10 @@ async fn save_settings(settings: serde_json::Value) -> Result<(), String> {
     }
     if let Some(sp) = settings.get("solo_sprints").and_then(|x| x.as_bool()) {
         doc["ui"]["solo_sprints"] = toml_edit::value(sp);
+    }
+    if let Some(rd) = settings.get("repos_dir").and_then(|x| x.as_str()) {
+        // Empty string clears the setting (falls back to [workspace].repos).
+        doc["workspace"]["repos_dir"] = toml_edit::value(rd);
     }
 
     std::fs::write(&p, doc.to_string()).map_err(|e| e.to_string())?;

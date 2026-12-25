@@ -3,7 +3,11 @@
 base_branch = "main"
 worktree_dir = "../.holdpoint-worktrees"
 branch_template = "feat/{{ticket_key}}-{{slug}}"
-# Local repo clones available to tickets / agents (relative to this repo root)
+# Base folder of your local git clones — scanned for the task repo picker
+# (immediate subdirectories containing .git). Env override: HOLDPOINT_REPOS_DIR.
+# When set, this replaces the static list below.
+repos_dir = "/Users/jason/GIT"
+# Fallback repo list when repos_dir is unset (relative to this repo root)
 repos = ["."]
 
 [provider]

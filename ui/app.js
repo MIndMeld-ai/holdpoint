@@ -25,6 +25,7 @@ const settingsModal = el('settings-modal');
 const settingTicketing = el('setting-ticketing');
 const settingVcs = el('setting-vcs');
 const settingCliPlatforms = el('setting-cli-platforms');
+const settingReposDir = el('setting-repos-dir');
 const soloSprintsRow = el('solo-sprints-row');
 const soloSprintsToggle = el('solo-sprints-toggle');
 const sprintSection = el('sprint-section');
@@ -62,7 +63,8 @@ let settings = {
   ticketing: 'local',
   version_control: 'github',
   cli_platforms: ['claude', 'codex', 'opencode'],
-  solo_sprints: false
+  solo_sprints: false,
+  repos_dir: ''
 };
 
 // Solo (local markdown) vs. enterprise (tracked provider) changes the sidebar:
@@ -111,6 +113,7 @@ async function loadSettings() {
 function openSettingsModal() {
   settingTicketing.value = settings.ticketing || 'local';
   settingVcs.value = settings.version_control || 'github';
+  if (settingReposDir) settingReposDir.value = settings.repos_dir || '';
   settingCliPlatforms.querySelectorAll('.repo-chip').forEach((chip) => {
     const on = (settings.cli_platforms || []).includes(chip.dataset.cli);
     chip.classList.toggle('on', on);
@@ -141,7 +144,8 @@ async function saveSettings() {
     ticketing: settingTicketing.value,
     version_control: settingVcs.value,
     cli_platforms: platforms,
-    solo_sprints: !!(soloSprintsToggle && soloSprintsToggle.classList.contains('on'))
+    solo_sprints: !!(soloSprintsToggle && soloSprintsToggle.classList.contains('on')),
+    repos_dir: (settingReposDir && settingReposDir.value.trim()) || ''
   };
   settingsModal.hidden = true;
   if (hasTauri()) {
@@ -153,7 +157,8 @@ async function saveSettings() {
   }
   renderAgentOptions();
   applyMode();
-  // Ticket provider may have changed — reload sprints + tickets from the new provider.
+  // Provider, sprints, and the repo list may all have changed.
+  await loadRepos();
   await loadSprints();
   await loadTickets();
   if (tickets.length) await selectTicket(tickets[0].id);
@@ -878,10 +883,18 @@ function escapeHtml(str) {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+// Strip ANSI escape sequences so live CLI output stays readable in the pane.
+function stripAnsi(s) {
+  return s
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')   // CSI sequences (colors, cursor)
+    .replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, '') // OSC sequences (window titles)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''); // other control chars
+}
+
 // Append raw text (from a live PTY) to the terminal.
 function termAppend(text) {
   const span = document.createElement('span');
-  span.textContent = text;
+  span.textContent = stripAnsi(text);
   terminalEl.appendChild(span);
   terminalEl.scrollTop = terminalEl.scrollHeight;
 }
