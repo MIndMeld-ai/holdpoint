@@ -72,6 +72,11 @@ args = ["--allowedTools", "Edit,Write,BBash(git diff:*)"]
 # Supported: "github", "gitlab", "bitbucket"
 type = "github"
 
+[ui]
+# Solo (local markdown) mode: show the sprint sidebar / sprint field so tasks
+# can be grouped into sprints. Enterprise providers always show sprints.
+solo_sprints = false
+
 [cli]
 # Enabled agent CLI platforms (one or more)
 platforms = ["claude", "codex", "opencode"]

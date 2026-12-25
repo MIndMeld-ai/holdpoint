@@ -452,11 +452,17 @@ async fn get_settings() -> Result<serde_json::Value, String> {
         .and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_else(|| vec!["claude".to_string()]);
+    let solo_sprints = v
+        .get("ui")
+        .and_then(|x| x.get("solo_sprints"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
 
     Ok(serde_json::json!({
         "ticketing": ticketing,
         "version_control": version_control,
         "cli_platforms": cli_platforms,
+        "solo_sprints": solo_sprints,
     }))
 }
 
@@ -483,6 +489,9 @@ async fn save_settings(settings: serde_json::Value) -> Result<(), String> {
             }
         }
         doc["cli"]["platforms"] = toml_edit::value(arr);
+    }
+    if let Some(sp) = settings.get("solo_sprints").and_then(|x| x.as_bool()) {
+        doc["ui"]["solo_sprints"] = toml_edit::value(sp);
     }
 
     std::fs::write(&p, doc.to_string()).map_err(|e| e.to_string())?;

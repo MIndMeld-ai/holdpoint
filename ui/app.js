@@ -25,6 +25,8 @@ const settingsModal = el('settings-modal');
 const settingTicketing = el('setting-ticketing');
 const settingVcs = el('setting-vcs');
 const settingCliPlatforms = el('setting-cli-platforms');
+const soloSprintsRow = el('solo-sprints-row');
+const soloSprintsToggle = el('solo-sprints-toggle');
 const sprintSection = el('sprint-section');
 const sprintSelect = el('sprint-select');
 const sprintDatesEl = el('sprint-dates');
@@ -59,15 +61,17 @@ let availableRepos = [];
 let settings = {
   ticketing: 'local',
   version_control: 'github',
-  cli_platforms: ['claude', 'codex', 'opencode']
+  cli_platforms: ['claude', 'codex', 'opencode'],
+  solo_sprints: false
 };
 
 // Solo (local markdown) vs. enterprise (tracked provider) changes the sidebar:
-// no sprint section, and "task" wording instead of "ticket".
+// "task" wording instead of "ticket", and sprints only when opted in.
 function applyMode() {
   const solo = (settings.ticketing || 'local') === 'local';
-  if (sprintSection) sprintSection.hidden = solo;
-  if (newTicketSprintRow) newTicketSprintRow.hidden = solo;
+  const showSprints = !solo || !!settings.solo_sprints;
+  if (sprintSection) sprintSection.hidden = !showSprints;
+  if (newTicketSprintRow) newTicketSprintRow.hidden = !showSprints;
   if (addTicketBtn) addTicketBtn.textContent = solo ? '+ New task' : '+ Add ticket';
   if (newTicketHeading) newTicketHeading.textContent = solo ? 'New task' : 'New ticket';
   if (queueEmptyEl) {
@@ -111,7 +115,15 @@ function openSettingsModal() {
     const on = (settings.cli_platforms || []).includes(chip.dataset.cli);
     chip.classList.toggle('on', on);
   });
+  syncSoloSprintsRow();
   settingsModal.hidden = false;
+}
+
+/** The "Group tasks into sprints" toggle only makes sense in solo mode. */
+function syncSoloSprintsRow() {
+  if (!soloSprintsRow || !soloSprintsToggle) return;
+  soloSprintsRow.hidden = settingTicketing.value !== 'local';
+  soloSprintsToggle.classList.toggle('on', !!settings.solo_sprints);
 }
 
 function closeSettingsModal() {
@@ -128,7 +140,8 @@ async function saveSettings() {
   settings = {
     ticketing: settingTicketing.value,
     version_control: settingVcs.value,
-    cli_platforms: platforms
+    cli_platforms: platforms,
+    solo_sprints: !!(soloSprintsToggle && soloSprintsToggle.classList.contains('on'))
   };
   settingsModal.hidden = true;
   if (hasTauri()) {
@@ -962,6 +975,15 @@ settingCliPlatforms.addEventListener('click', (e) => {
   e.preventDefault();
   chip.classList.toggle('on');
 });
+
+// Solo sprint toggle: chip toggles, ticketing select shows/hides the row.
+if (soloSprintsToggle) {
+  soloSprintsToggle.addEventListener('click', (e) => {
+    e.preventDefault();
+    soloSprintsToggle.classList.toggle('on');
+  });
+}
+settingTicketing.addEventListener('change', syncSoloSprintsRow);
 
 // ---------------------------------------------------------------- init
 

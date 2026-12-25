@@ -567,5 +567,7 @@ html, body {
 .settings-modal { width: 520px; }
 .settings-section { display: flex; flex-direction: column; gap: 6px; }
 .settings-section.select .field { height: 38px; padding: 8px 10px; }
+.settings-section .repo-chip { cursor: pointer; align-self: flex-start; }
+.settings-hint { font-size: 11px; color: var(--muted); }
 .cli-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .cli-grid .repo-chip { cursor: pointer; }
