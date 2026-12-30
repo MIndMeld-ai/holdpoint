@@ -178,11 +178,20 @@ fn get_settings(state: State<AppState>) -> CommandResult<Settings> {
             .unwrap_or(false),
         repos_dir: std::env::var("HOLDPOINT_REPOS_DIR")
             .unwrap_or_else(|_| string("workspace", "repos_dir", "")),
-        workspace_repo: state.root.to_string_lossy().into_owned(),
+        workspace_repo: if state.root.join(".git").exists() {
+            state.root.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        },
     })
 }
 #[tauri::command]
 fn save_settings(state: State<AppState>, settings: Settings) -> CommandResult<()> {
+    if !settings.repos_dir.is_empty() {
+        let dir = state.root.join(&settings.repos_dir);
+        std::fs::read_dir(&dir)
+            .map_err(|e| format!("Cannot read repos folder {}: {e}", dir.display()))?;
+    }
     let path = state.root.join(".holdpoint.toml");
     let raw = if path.exists() {
         std::fs::read_to_string(&path).map_err(error)?
@@ -227,7 +236,13 @@ fn list_repos(state: State<AppState>) -> CommandResult<Vec<String>> {
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         })
-        .unwrap_or_else(|| vec![".".into()]))
+        .unwrap_or_else(|| {
+            if state.root.join(".git").exists() {
+                vec![".".into()]
+            } else {
+                Vec::new()
+            }
+        }))
 }
 
 /// This blocking command runs on Tauri's async worker pool, leaving IPC responsive.
@@ -420,15 +435,22 @@ async fn read_task_diff(
     .map_err(error)?
 }
 
-fn workspace_root() -> PathBuf {
+fn workspace_root(data: &std::path::Path) -> std::io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("HOLDPOINT_WORKSPACE") {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
     }
-    let cwd = std::env::current_dir().expect("Working directory unavailable");
-    if cwd.file_name().is_some_and(|n| n == "src-tauri") {
-        return cwd.parent().unwrap().to_path_buf();
+    let cwd = std::env::current_dir()?;
+    let candidate = if cwd.file_name().is_some_and(|n| n == "src-tauri") {
+        cwd.parent().unwrap_or(&cwd)
+    } else {
+        &cwd
+    };
+    if candidate.join(".git").exists() || candidate.join(".holdpoint.toml").exists() {
+        return Ok(candidate.to_path_buf());
     }
-    cwd
+    let root = data.join("workspace");
+    std::fs::create_dir_all(&root)?;
+    Ok(root)
 }
 fn main() {
     tauri::Builder::default()
@@ -466,7 +488,7 @@ fn main() {
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
-            let root = workspace_root().canonicalize()?;
+            let root = workspace_root(&data)?.canonicalize()?;
             use std::hash::{Hash, Hasher};
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             root.hash(&mut hash);

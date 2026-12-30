@@ -107,7 +107,7 @@ async function loadSettings() {
     try {
       const s = await invoke('get_settings');
       if (s && s.ticketing) settings = { ...settings, ...s };
-      if (s?.workspace_repo) workspaceRepo = s.workspace_repo;
+      if (typeof s?.workspace_repo === 'string') workspaceRepo = s.workspace_repo;
     } catch (e) {
       console.warn('get_settings failed', e);
     }
@@ -117,6 +117,7 @@ async function loadSettings() {
 }
 
 function openSettingsModal() {
+  el('settings-error').textContent = '';
   settingTicketing.value = settings.ticketing || 'local';
   settingVcs.value = settings.version_control || 'github';
   if (settingReposDir) settingReposDir.value = settings.repos_dir || '';
@@ -146,21 +147,24 @@ async function saveSettings() {
     // keep at least one
     platforms.push('claude');
   }
-  settings = {
+  const nextSettings = {
     ticketing: settingTicketing.value,
     version_control: settingVcs.value,
     cli_platforms: platforms,
     solo_sprints: !!(soloSprintsToggle && soloSprintsToggle.classList.contains('on')),
     repos_dir: (settingReposDir && settingReposDir.value.trim()) || ''
   };
-  settingsModal.hidden = true;
   if (hasTauri()) {
     try {
-      await invoke('save_settings', { settings });
+      await invoke('save_settings', { settings: nextSettings });
     } catch (e) {
       console.warn('save_settings failed', e);
+      el('settings-error').textContent = `Could not save settings: ${e}`;
+      return;
     }
   }
+  settings = nextSettings;
+  settingsModal.hidden = true;
   renderAgentOptions();
   applyMode();
   // Provider, sprints, and the repo list may all have changed.
@@ -588,7 +592,7 @@ function renderRepoSummary(ticket) {
 }
 
 function renderRepoOptions() {
-  const all = [...new Set([workspaceRepo, ...availableRepos.map(normalizedRepo)])];
+  const all = [...new Set([workspaceRepo, ...availableRepos.map(normalizedRepo)].filter(Boolean))];
   const query = repoSearch.value.trim().toLocaleLowerCase();
   const matches = all.filter((repo) => `${repoName(repo)} ${repo} ${repo === workspaceRepo ? 'current workspace' : ''}`.toLocaleLowerCase().includes(query));
   el('new-ticket-repo-results').textContent = `${matches.length} of ${all.length} repositories`;
@@ -636,7 +640,7 @@ function openNewTicketModal() {
   }
 
   selectedTaskRepos.clear();
-  selectedTaskRepos.add(workspaceRepo);
+  if (workspaceRepo) selectedTaskRepos.add(workspaceRepo);
   repoSearch.value = '';
   repoPicker.open = false;
   renderRepoOptions();
