@@ -11,14 +11,17 @@ const progressFillEl = el('progress-fill');
 const terminalEl = el('terminal');
 const ticketTitleEl = el('ticket-title');
 const ticketPathEl = el('ticket-path');
-const agentInputEl = el('agent-input');
 const filterTabsEl = el('filter-tabs');
-const repoChipsEl = el('repo-chips');
+const repoSummaryEl = el('repo-summary');
 const addTicketBtn = el('add-ticket-btn');
 const newTicketModal = el('new-ticket-modal');
 const newTicketTitle = el('new-ticket-title');
 const newTicketDesc = el('new-ticket-desc');
 const newTicketRepos = el('new-ticket-repos');
+const repoPicker = el('new-ticket-repo-picker');
+const repoSearch = el('new-ticket-repo-search');
+const repoOptionsEl = el('new-ticket-repo-options');
+const selectedTaskRepos = new Set();
 
 const settingsBtn = el('settings-btn');
 const settingsModal = el('settings-modal');
@@ -59,10 +62,11 @@ const AGENT_LABELS = {
 };
 
 let availableRepos = [];
+let workspaceRepo = '.';
 let settings = {
   ticketing: 'local',
   version_control: 'github',
-  cli_platforms: ['claude', 'codex', 'opencode'],
+  cli_platforms: ['claude', 'codex'],
   solo_sprints: false,
   repos_dir: ''
 };
@@ -86,9 +90,10 @@ function applyMode() {
 // Rebuild the agent dropdown to only show enabled CLI platforms.
 function renderAgentOptions() {
   if (!agentSelect) return;
-  const platforms = (settings.cli_platforms && settings.cli_platforms.length)
-    ? settings.cli_platforms
-    : ['claude'];
+  const platforms = [...new Set([
+    ...(settings.cli_platforms?.length ? settings.cli_platforms : ['claude']),
+    ...[...taskSessions.values()].filter((s) => s.state === 'running').map((s) => s.agent)
+  ])];
   const current = agentSelect.value;
   agentSelect.innerHTML = platforms.map((p) => {
     const label = AGENT_LABELS[p] || p;
@@ -102,6 +107,7 @@ async function loadSettings() {
     try {
       const s = await invoke('get_settings');
       if (s && s.ticketing) settings = { ...settings, ...s };
+      if (s?.workspace_repo) workspaceRepo = s.workspace_repo;
     } catch (e) {
       console.warn('get_settings failed', e);
     }
@@ -179,14 +185,13 @@ let selectedSprintId = null; // null = all tickets
 let sprintsEditable = false;  // full CRUD only on the local provider
 let editingSprintId = null;    // sprint form: null = creating
 let selectedId = null;
-let selectedSessionId = null;
-let liveSessionId = null;
+let terminalWorkspace;
+const taskSessions = new Map();
 let currentFilter = 'all';
-const sessionStates = {}; // session_id -> state
 const ticketMeta = {};     // ticket_id -> { agent, state }
 
-const hasTauri = () => window.__TAURI__ && window.__TAURI__.invoke;
-const invoke = (cmd, args) => window.__TAURI__.invoke(cmd, args);
+const hasTauri = () => !!window.__TAURI__?.core?.invoke;
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 
 // ---------------------------------------------------------------- data
 
@@ -194,10 +199,10 @@ async function loadTickets() {
   if (hasTauri()) {
     try {
       const t = await invoke('fetch_tickets');
-      tickets = Array.isArray(t) && t.length ? t : MOCK_TICKETS;
+      tickets = Array.isArray(t) ? t : [];
     } catch (e) {
-      console.warn('fetch_tickets failed, using sample data', e);
-      tickets = MOCK_TICKETS;
+      termLine(`Could not load tasks: ${e}`);
+      tickets = [];
     }
   } else {
     tickets = MOCK_TICKETS;
@@ -401,12 +406,12 @@ async function saveSprint() {
   } else {
     if (hasTauri()) {
       try {
-        await invoke('create_sprint', {
+        await invoke('create_sprint', { draft: {
           name,
           start_date: startDate,
           end_date: endDate,
           state
-        });
+        } });
       } catch (e) {
         console.warn('create_sprint failed', e);
         renderSprintManageList(`Create failed: ${e}`);
@@ -432,11 +437,11 @@ function seedMeta() {
   const agents = (settings.cli_platforms && settings.cli_platforms.length)
     ? settings.cli_platforms
     : ['claude'];
-  tickets.forEach((t, i) => {
+  tickets.forEach((t) => {
     if (!ticketMeta[t.id]) {
       ticketMeta[t.id] = {
-        // A ticket's stored CLI choice wins; otherwise cycle the enabled platforms.
-        agent: t.agent || agents[i % agents.length],
+        // A ticket's stored CLI choice wins; otherwise use the first enabled platform.
+        agent: t.agent || agents[0],
         state: 'idle'
       };
     }
@@ -446,15 +451,12 @@ function seedMeta() {
 async function restoreSessions() {
   if (!hasTauri()) return;
   try {
-    const sessions = await invoke('restore_sessions', { db_path: './holdpoint.db' });
-    if (Array.isArray(sessions)) {
-      sessions.forEach((s) => {
-        if (s.session_id) sessionStates[s.session_id] = s.state;
-      });
+    const sessions = await invoke('restore_sessions');
+    // Prefer current live sessions over historical records.
+    for (const s of sessions) {
+      if (!taskSessions.has(s.ticket_id)) taskSessions.set(s.ticket_id, s);
     }
-  } catch (e) {
-    console.warn('restore_sessions failed', e);
-  }
+  } catch (e) { termLine(`Could not restore sessions: ${e}`); }
 }
 
 // ---------------------------------------------------------------- state display
@@ -462,7 +464,11 @@ async function restoreSessions() {
 function stateDisplay(state) {
   switch (state) {
     case 'needs_approval': return { cls: 'amber', label: 'Needs you' };
-    case 'running': return { cls: 'blue', label: 'Working' };
+    case 'running': return { cls: 'blue', label: 'Running' };
+    case 'exited': return { cls: 'gray', label: 'Exited' };
+    case 'stopped': return { cls: 'gray', label: 'Stopped' };
+    case 'interrupted': return { cls: 'amber', label: 'Restart needed' };
+    case 'error': return { cls: 'amber', label: 'Error' };
     default: return { cls: 'gray', label: 'Idle' };
   }
 }
@@ -522,28 +528,25 @@ function renderTickets() {
 
 // ---------------------------------------------------------------- terminal
 
-const terminalLines = [];
-
-function termReset() {
-  terminalLines.length = 0;
-  terminalEl.innerHTML = '';
+function termLine(text) {
+  const notice = el('terminal-notice');
+  notice.textContent = text;
+  notice.hidden = false;
 }
 
-function termLine(text, cls = '') {
-  terminalLines.push({ text, cls });
-  const div = document.createElement('div');
-  if (cls) div.className = cls;
-  div.textContent = text;
-  terminalEl.appendChild(div);
-  terminalEl.scrollTop = terminalEl.scrollHeight;
-}
-
-function termCursor() {
-  const div = document.createElement('div');
-  div.className = 'line-muted';
-  div.innerHTML = '<span class="cursor"></span>';
-  terminalEl.appendChild(div);
-  terminalEl.scrollTop = terminalEl.scrollHeight;
+function sessionUpdated(session) {
+  const old = taskSessions.get(session.ticket_id);
+  taskSessions.set(session.ticket_id, session);
+  const meta = ticketMeta[session.ticket_id] || (ticketMeta[session.ticket_id] = {});
+  meta.agent = session.agent; meta.state = session.state;
+  if (session.ticket_id === selectedId) {
+    ticketPathEl.textContent = session.worktree_path;
+    agentSelect.disabled = session.state === 'running';
+    if (agentSelect.disabled) agentSelect.value = session.agent;
+    el('stop-btn').disabled = session.state !== 'running';
+    if (session.error && session.error !== old?.error) termLine(session.error);
+  }
+  if (!old || old.state !== session.state || old.agent !== session.agent) renderTickets();
 }
 
 // ---------------------------------------------------------------- actions
@@ -562,36 +565,51 @@ async function loadRepos() {
   }
 }
 
-function renderRepoChips(ticket) {
-  if (!availableRepos.length) { repoChipsEl.innerHTML = ''; return; }
-  const assigned = (ticket && ticket.repos) || [];
-  repoChipsEl.innerHTML = '<span class="repo-label">REPOS</span>' + availableRepos.map((r) => {
-    const on = assigned.includes(r);
-    return `<button class="repo-chip ${on ? 'on' : ''}" data-repo="${escapeHtml(r)}"><span class="tick">✓</span>${escapeHtml(r)}</button>`;
-  }).join('');
-  repoChipsEl.querySelectorAll('.repo-chip').forEach((btn) => {
-    btn.addEventListener('click', () => toggleRepo(ticket.id, btn.dataset.repo));
-  });
+function normalizedRepo(repo) {
+  return repo === '.' ? workspaceRepo : repo;
 }
 
-async function toggleRepo(ticketId, repo) {
-  const t = tickets.find((x) => x.id === ticketId);
-  if (!t) return;
-  let repos = t.repos ? [...t.repos] : [];
-  if (repos.includes(repo)) repos = repos.filter((r) => r !== repo);
-  else repos.push(repo);
-  t.repos = repos;
-  renderRepoChips(t);
-  if (hasTauri()) {
-    try {
-      await invoke('set_ticket_repos', { id: ticketId, repos });
-    } catch (e) {
-      console.warn('set_ticket_repos failed', e);
-    }
+function repoName(repo) {
+  const path = normalizedRepo(repo);
+  return path === '.' ? 'Current workspace' : path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+}
+
+function renderRepoSummary(ticket) {
+  const assigned = [...new Set((ticket.repos?.length ? ticket.repos : ['.']).map(normalizedRepo))];
+  if (assigned.length === 1) {
+    repoSummaryEl.innerHTML = `<span class="assigned-repo" title="${escapeHtml(assigned[0])}">${escapeHtml(repoName(assigned[0]))}</span>`;
+    return;
   }
+  repoSummaryEl.innerHTML = `<details class="assigned-repos">
+    <summary>${assigned.length} repositories</summary>
+    <ul>${assigned.map((repo) => `<li><strong>${escapeHtml(repoName(repo))}</strong><span>${escapeHtml(repo)}</span></li>`).join('')}</ul>
+  </details>`;
+}
+
+function renderRepoOptions() {
+  const all = [...new Set([workspaceRepo, ...availableRepos.map(normalizedRepo)])];
+  const query = repoSearch.value.trim().toLocaleLowerCase();
+  const matches = all.filter((repo) => `${repoName(repo)} ${repo} ${repo === workspaceRepo ? 'current workspace' : ''}`.toLocaleLowerCase().includes(query));
+  el('new-ticket-repo-results').textContent = `${matches.length} of ${all.length} repositories`;
+  repoOptionsEl.innerHTML = matches.length ? matches.map((repo) => `
+    <label class="repo-option">
+      <input type="checkbox" value="${escapeHtml(repo)}" ${selectedTaskRepos.has(repo) ? 'checked' : ''} />
+      <span><strong>${escapeHtml(repoName(repo))}${repo === workspaceRepo ? ' <small>Current workspace</small>' : ''}</strong><span class="repo-option-path">${escapeHtml(repo)}</span></span>
+    </label>`).join('') : '<div class="repo-no-results">No repositories match your search.</div>';
+}
+
+function renderSelectedRepos() {
+  const count = selectedTaskRepos.size;
+  el('new-ticket-repo-count').textContent = count ? `${count} ${count === 1 ? 'repository' : 'repositories'} selected` : 'Choose repositories';
+  el('new-ticket-create').disabled = count === 0;
+  newTicketRepos.innerHTML = [...selectedTaskRepos].map((repo) => `
+    <button type="button" class="repo-chip on" data-repo="${escapeHtml(repo)}" title="${escapeHtml(repo)}" aria-label="Remove ${escapeHtml(repoName(repo))} (${escapeHtml(repo)})">
+      <span class="selected-repo-name">${escapeHtml(repoName(repo))}</span><span aria-hidden="true">×</span>
+    </button>`).join('');
 }
 
 function openNewTicketModal() {
+  el('new-ticket-error').textContent = '';
   newTicketTitle.value = '';
   newTicketDesc.value = '';
   newTicketComponents.value = '';
@@ -616,25 +634,27 @@ function openNewTicketModal() {
     if (agentSelect && agentSelect.value) newTicketCli.value = agentSelect.value;
   }
 
-  newTicketRepos.innerHTML = availableRepos.map((r) =>
-    `<label class="repo-chip on" data-repo="${escapeHtml(r)}"><span class="tick">✓</span>${escapeHtml(r)}</label>`
-  ).join('');
-  newTicketRepos.querySelectorAll('.repo-chip').forEach((chip) => {
-    chip.addEventListener('click', (e) => { e.preventDefault(); chip.classList.toggle('on'); });
-  });
+  selectedTaskRepos.clear();
+  selectedTaskRepos.add(workspaceRepo);
+  repoSearch.value = '';
+  repoPicker.open = false;
+  renderRepoOptions();
+  renderSelectedRepos();
   newTicketModal.hidden = false;
   newTicketTitle.focus();
 }
 
 function closeNewTicketModal() {
+  repoPicker.open = false;
   newTicketModal.hidden = true;
+  addTicketBtn.focus();
 }
 
 async function createNewTicket() {
   const title = newTicketTitle.value.trim();
-  if (!title) return;
+  if (!title || !selectedTaskRepos.size) return;
   const desc = newTicketDesc.value.trim();
-  const repos = Array.from(newTicketRepos.querySelectorAll('.repo-chip.on')).map((c) => c.dataset.repo);
+  const repos = [...selectedTaskRepos];
   const components = newTicketComponents.value
     .split(',')
     .map((s) => s.trim())
@@ -654,17 +674,24 @@ async function createNewTicket() {
         sprint,
         agent
       });
-      newTicketModal.hidden = true;
+      closeNewTicketModal();
       await loadTickets();
+      // Remote providers may not persist a local CLI preference in their ticket fields.
+      const task = tickets.find((t) => t.id === created.id);
+      if (task && agent) {
+        task.agent = agent;
+        ticketMeta[task.id].agent = agent;
+      }
       await selectTicket(created.id);
       return;
     } catch (e) {
       console.warn('create_ticket failed', e);
-      termLine(`! create ticket failed: ${e}`, 'line-warn');
+      el('new-ticket-error').textContent = `Could not create task: ${e}`;
+      return;
     }
   }
   // Fallback (non-Tauri)
-  newTicketModal.hidden = true;
+  closeNewTicketModal();
   const id = 'LOCAL-' + String(tickets.length + 1).padStart(3, '0');
   tickets.unshift({ id, title, status: 'to_do', provider: 'localmarkdown', repos, sprint, sizing, components, agent });
   seedMeta();
@@ -674,201 +701,53 @@ async function createNewTicket() {
 
 async function selectTicket(id) {
   selectedId = id;
-  selectedSessionId = null;
   const t = tickets.find((x) => x.id === id);
   if (!t) return;
-
-  // A ticket's stored CLI choice drives the composer selector.
-  if (agentSelect && t.agent) {
-    if (Array.from(agentSelect.options).some((o) => o.value === t.agent)) {
-      agentSelect.value = t.agent;
-    }
-  }
-  const meta = ticketMeta[t.id];
-  if (meta && t.agent) meta.agent = t.agent;
-
+  const session = taskSessions.get(id);
+  agentSelect.disabled = session?.state === 'running';
+  agentSelect.value = (agentSelect.disabled ? session.agent : t.agent) || ticketMeta[id]?.agent || 'claude';
   ticketTitleEl.textContent = `${t.id} · ${t.title}`;
-  ticketPathEl.textContent = `../.holdpoint-worktrees/feat/${t.id}-${slugify(t.title)}`;
-
-  termReset();
-  renderTickets();
-  renderRepoChips(t);
-
-  await spawnAndStream(t);
-}
-
-async function spawnAndStream(t) {
-  const meta = ticketMeta[t.id] || (ticketMeta[t.id] = { agent: 'claude', state: 'idle' });
-  // The composer dropdown decides which enabled CLI runs this ticket.
-  const agent = (agentSelect && agentSelect.value) || meta.agent;
-  meta.agent = agent;
-
-  termLine(`$ ${agent} --allowedTools "Edit,Write,Bash(git diff:*)"`, 'line-muted');
-  termLine(`Reading ticket ${t.id} from ${(t.provider || 'local').replace('localmarkdown', 'markdown')}…`, 'line-bright');
-  termLine(`Branch: feat/${t.id}-${slugify(t.title)} (worktree ready)`, 'line-bright');
-  termLine('✓ Bootstrap: .env copied · node_modules linked · APP_PORT=4100', 'line-ok');
-
-  // Spawn via Tauri if available
-  let spawnRes = null;
-  if (hasTauri()) {
-    try {
-      const res = await invoke('spawn_agent', {
-        ticket_id: t.id,
-        ticket_title: t.title,
-        agent,
-        repos: t.repos || []
-      });
-      spawnRes = res;
-      selectedSessionId = res.session_id;
-      sessionStates[res.session_id] = res.state;
-      meta.state = res.state;
-      if (res.worktrees && res.worktrees.length) {
-        res.worktrees.forEach((w) => termLine(`✓ worktree ${w.repo}: ${w.path}`, 'line-ok'));
-      }
-      if (res.worktree_error) {
-        termLine(`! worktree: ${res.worktree_error}`, 'line-warn');
-      }
-      renderTickets();
-    } catch (e) {
-      console.warn('spawn_agent failed', e);
-    }
-  }
-
-  // Real PTY: output arrives via the `pty-output` event listener.
-  if (spawnRes && spawnRes.live) {
-    liveSessionId = spawnRes.session_id;
-    termLine(`› live PTY session started (${agent})`, 'line-ok');
+  ticketPathEl.textContent = session?.worktree_path || 'Preparing isolated worktree…';
+  el('terminal-notice').hidden = true;
+  el('stop-btn').disabled = session?.state !== 'running';
+  renderTickets(); renderRepoSummary(t);
+  if (!hasTauri()) {
+    termLine('Interactive terminals require the HoldPoint desktop app.');
     return;
   }
-  if (spawnRes && spawnRes.spawn_error) {
-    termLine(`! spawn failed: ${spawnRes.spawn_error} — showing simulated output`, 'line-warn');
-  }
-
-  const narrative = [
-    `Found issue in ${slugify(t.title)}: edge case not handled.`,
-    'Proposed change: serialize the operation with a single in-flight promise.',
-    `? Approve edit to src/${slugify(t.title).slice(0, 20)}.ts (+18 −6)? [y/N]`
-  ];
-
-  // Simulated PTY chunks driving the attention state machine
-  const chunks = [
-    { text: narrative[0], state: 'running' },
-    { text: narrative[1], state: 'running' },
-    { text: narrative[2], state: 'needs_approval' }
-  ];
-
-  for (const ch of chunks) {
-    if (hasTauri() && selectedSessionId) {
-      try {
-        const state = await invoke('stream_pty_output', {
-          session_id: selectedSessionId,
-          chunk: ch.text + '\n',
-          agent
-        });
-        meta.state = state;
-        sessionStates[selectedSessionId] = state;
-        renderTickets();
-        termLine(ch.text, ch.state === 'needs_approval' ? 'line-warn' : 'line-bright');
-        await sleep(350);
-        continue;
-      } catch (e) {
-        console.warn('stream_pty_output failed', e);
-      }
+  if (!terminalWorkspace) { termLine('Terminal emulator failed to load. Rebuild the bundled terminal assets.'); return; }
+  try {
+    await terminalWorkspace.open(id, async () => {
+      if (session) return session;
+      return invoke('spawn_agent', { ticket_id: id, agent: t.agent || ticketMeta[id]?.agent || 'claude', restart: false, rows: 24, cols: 80 });
+    });
+    if (selectedId === id) {
+      sessionUpdated(terminalWorkspace.current().session);
+      terminalWorkspace.focus();
     }
-    // Fallback (non-Tauri): animate locally
-    meta.state = ch.state;
-    renderTickets();
-    termLine(ch.text, ch.state === 'needs_approval' ? 'line-warn' : 'line-bright');
-    await sleep(400);
+  } catch (e) {
+    if (selectedId === id) { ticketPathEl.textContent = 'Session could not start'; termLine(String(e)); }
   }
-  termCursor();
 }
 
-function slugify(s) {
-  return String(s)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-}
-
-async function sendToAgent() {
-  const text = agentInputEl.value.trim();
-  if (!text || !selectedId) return;
-  agentInputEl.value = '';
-  termLine(`› ${text}`, 'line-bright');
-  const meta = ticketMeta[selectedId] || { agent: 'claude', state: 'idle' };
-
-  // Live PTY: forward the message to the running process stdin.
-  if (hasTauri() && liveSessionId && liveSessionId === selectedSessionId) {
-    try {
-      await invoke('send_pty_input', { session_id: selectedSessionId, data: text + '\n' });
-      return;
-    } catch (e) {
-      console.warn('send_pty_input failed', e);
-    }
-  }
-
-  if (hasTauri() && selectedSessionId) {
-    try {
-      const state = await invoke('stream_pty_output', {
-        session_id: selectedSessionId,
-        chunk: text + '\n',
-        agent: meta.agent
-      });
-      meta.state = state;
-      renderTickets();
-    } catch (e) {
-      console.warn('stream_pty_output failed', e);
-    }
-  } else {
-    meta.state = 'running';
-    renderTickets();
-  }
-  termCursor();
-}
-
-async function approve() {
-  if (!selectedId) return;
-  // Live PTY: send approval keystroke to the process.
-  if (hasTauri() && liveSessionId && liveSessionId === selectedSessionId) {
-    try {
-      await invoke('send_pty_input', { session_id: selectedSessionId, data: 'y\n' });
-      termLine('✓ approved — sent to process', 'line-ok');
-      return;
-    } catch (e) {
-      console.warn('approve send_pty_input failed', e);
-    }
-  }
-  if (hasTauri() && selectedSessionId) {
-    try {
-      const state = await invoke('stream_pty_output', {
-        session_id: selectedSessionId,
-        chunk: 'y\n',
-        agent: (ticketMeta[selectedId] || {}).agent || 'claude'
-      });
-      ticketMeta[selectedId].state = state;
-      renderTickets();
-      termLine('✓ approved — continuing', 'line-ok');
-      return;
-    } catch (e) {
-      console.warn('approve failed', e);
-    }
-  }
-  ticketMeta[selectedId].state = 'running';
-  renderTickets();
-  termLine('✓ approved — continuing', 'line-ok');
+async function stopAgent() {
+  const view = terminalWorkspace?.current();
+  if (!view) return;
+  try { await invoke('stop_agent', { session_id: view.session.session_id }); }
+  catch (e) { termLine(String(e)); }
 }
 
 async function restartAgent() {
-  if (!selectedId) return;
-  const t = tickets.find((x) => x.id === selectedId);
-  if (!t) return;
-  termReset();
-  liveSessionId = null;
-  ticketMeta[t.id].state = 'idle';
-  renderTickets();
-  await spawnAndStream(t);
+  if (!selectedId || !hasTauri()) return;
+  const id = selectedId;
+  const agent = agentSelect.value;
+  const btn = el('restart-btn'); btn.disabled = true;
+  try {
+    const session = await invoke('spawn_agent', { ticket_id: id, agent, restart: true, rows: 24, cols: 80 });
+    terminalWorkspace.attach(session);
+    if (selectedId === id) { el('terminal-notice').hidden = true; terminalWorkspace.focus(); }
+  } catch (e) { if (selectedId === id) termLine(String(e)); }
+  finally { btn.disabled = false; }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -881,44 +760,6 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-// Strip ANSI escape sequences so live CLI output stays readable in the pane.
-function stripAnsi(s) {
-  return s
-    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')   // CSI sequences (colors, cursor)
-    .replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, '') // OSC sequences (window titles)
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''); // other control chars
-}
-
-// Append raw text (from a live PTY) to the terminal.
-function termAppend(text) {
-  const span = document.createElement('span');
-  span.textContent = stripAnsi(text);
-  terminalEl.appendChild(span);
-  terminalEl.scrollTop = terminalEl.scrollHeight;
-}
-
-// Listen for real PTY output events emitted by the backend.
-async function setupPtyListener() {
-  if (!hasTauri() || !window.__TAURI__.event) return;
-  try {
-    await window.__TAURI__.event.listen('pty-output', (ev) => {
-      const payload = ev && ev.payload ? ev.payload : ev;
-      if (!payload) return;
-      if (payload.session_id && payload.session_id !== (liveSessionId || selectedSessionId)) return;
-      if (payload.chunk) termAppend(payload.chunk);
-      if (payload.state) {
-        const meta = ticketMeta[payload.session_id];
-        if (meta) meta.state = payload.state;
-        renderTickets();
-      }
-    });
-  } catch (e) {
-    console.warn('pty listener failed', e);
-  }
-}
-
 // ---------------------------------------------------------------- wiring
 
 filterTabsEl.addEventListener('click', (e) => {
@@ -929,11 +770,7 @@ filterTabsEl.addEventListener('click', (e) => {
   renderTickets();
 });
 
-agentInputEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') sendToAgent();
-});
-
-el('approve-btn').addEventListener('click', approve);
+el('stop-btn').addEventListener('click', stopAgent);
 el('restart-btn').addEventListener('click', restartAgent);
 el('diff-btn').addEventListener('click', () => termLine('› diff viewer not wired yet', 'line-muted'));
 
@@ -942,6 +779,40 @@ el('new-ticket-cancel').addEventListener('click', closeNewTicketModal);
 el('new-ticket-create').addEventListener('click', createNewTicket);
 newTicketTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter') createNewTicket(); });
 newTicketModal.addEventListener('click', (e) => { if (e.target === newTicketModal) closeNewTicketModal(); });
+repoSearch.addEventListener('input', renderRepoOptions);
+repoOptionsEl.addEventListener('change', (e) => {
+  const checkbox = e.target.closest('input[type="checkbox"]');
+  if (!checkbox) return;
+  if (checkbox.checked) selectedTaskRepos.add(checkbox.value);
+  else selectedTaskRepos.delete(checkbox.value);
+  renderSelectedRepos();
+});
+newTicketRepos.addEventListener('click', (e) => {
+  const button = e.target.closest('button[data-repo]');
+  if (!button) return;
+  selectedTaskRepos.delete(button.dataset.repo);
+  renderSelectedRepos();
+  renderRepoOptions();
+  repoPicker.querySelector('summary').focus();
+});
+repoPicker.addEventListener('toggle', () => {
+  if (repoPicker.open) repoSearch.focus();
+});
+newTicketModal.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  if (repoPicker.open) {
+    repoPicker.open = false;
+    repoPicker.querySelector('summary').focus();
+  } else closeNewTicketModal();
+});
+document.addEventListener('click', (e) => {
+  if (!repoPicker.contains(e.target)) repoPicker.open = false;
+  if (!repoSummaryEl.contains(e.target)) {
+    const details = repoSummaryEl.querySelector('details');
+    if (details) details.open = false;
+  }
+});
 
 // Sprint selection filters the ticket queue; dates/progress update live.
 if (sprintSelect) {
@@ -959,14 +830,14 @@ el('sprints-close').addEventListener('click', closeSprintsModal);
 sprintsModal.addEventListener('click', (e) => { if (e.target === sprintsModal) closeSprintsModal(); });
 sprintNameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveSprint(); });
 
-// Changing the composer CLI stores it as this ticket's preferred agent.
+// Changing the header CLI stores it as this ticket's preferred agent.
 if (agentSelect) {
   agentSelect.addEventListener('change', async () => {
     if (!selectedId || !agentSelect.value) return;
     const t = tickets.find((x) => x.id === selectedId);
     if (t) t.agent = agentSelect.value;
     const meta = ticketMeta[selectedId];
-    if (meta) meta.agent = agentSelect.value;
+    if (meta && !taskSessions.has(selectedId)) meta.agent = agentSelect.value;
     if (hasTauri()) {
       try {
         await invoke('set_ticket_agent', { id: selectedId, agent: agentSelect.value });
@@ -1002,9 +873,15 @@ settingTicketing.addEventListener('change', syncSoloSprintsRow);
 
 (async () => {
   renderTickets();
-  await setupPtyListener();
-  await loadRepos();
+  if (hasTauri() && window.Terminal && window.FitAddon) {
+    terminalWorkspace = new TerminalWorkspace({
+      host: terminalEl, invoke, Terminal: window.Terminal, FitAddon: window.FitAddon.FitAddon,
+      onSession: sessionUpdated,
+      onError: (error, ticketId) => { if (selectedId === ticketId) termLine(String(error)); }
+    });
+  }
   await loadSettings();
+  await loadRepos();
   applyMode();
   await loadSprints();
   await loadTickets();

@@ -1,0 +1,12 @@
+{
+  "name": "holdpoint-ui",
+  "private": true,
+  "scripts": {
+    "vendor": "node scripts/vendor-terminal.cjs",
+    "test": "node --test ui/*.test.cjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0"
+  }
+}

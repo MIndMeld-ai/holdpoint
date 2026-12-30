@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>HoldPoint</title>
+  <link rel="stylesheet" href="vendor/xterm.css" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -52,37 +53,35 @@
         </div>
       </aside>
 
-      <!-- Main: ticket header + terminal + composer -->
+      <!-- Main: ticket header + terminal -->
       <main class="main">
         <div class="main-header">
           <div class="ticket-head">
             <h2 id="ticket-title">Select a ticket</h2>
             <div id="ticket-path" class="ticket-path">—</div>
-            <div id="repo-chips" class="repo-row"></div>
+            <div id="repo-summary" class="repo-summary"></div>
           </div>
           <div class="main-actions">
+            <select id="agent-select" class="agent-select" title="CLI agent" aria-label="CLI agent"></select>
             <button class="btn ghost" id="diff-btn">Diff</button>
             <button class="btn ghost" id="restart-btn">Restart</button>
-            <button class="btn amber" id="approve-btn">Approve</button>
+            <button class="btn ghost" id="stop-btn" disabled>Stop</button>
           </div>
         </div>
 
         <div class="terminal-wrap">
-          <pre id="terminal" class="terminal"></pre>
+          <div id="terminal-notice" role="status" hidden></div>
+          <div id="terminal" class="task-terminals" aria-label="Task terminal"></div>
         </div>
 
-        <div class="composer">
-          <select id="agent-select" class="agent-select" title="CLI agent"></select>
-          <span class="prompt">›</span>
-          <input id="agent-input" type="text" placeholder="Send to agent…" autocomplete="off" />
-        </div>
       </main>
     </div>
   </div>
   <!-- New ticket modal -->
   <div class="modal-backdrop" id="new-ticket-modal" hidden>
-    <div class="modal">
+    <div class="modal task-modal">
       <h3 id="new-ticket-heading">New ticket</h3>
+      <div id="new-ticket-error" role="alert"></div>
       <input id="new-ticket-title" class="field" placeholder="Title" autocomplete="off" />
       <textarea id="new-ticket-desc" class="field" rows="4" placeholder="Description"></textarea>
       <div class="modal-grid">
@@ -112,7 +111,21 @@
           <select id="new-ticket-cli" class="field"></select>
         </div>
       </div>
-      <div class="modal-repos" id="new-ticket-repos"></div>
+      <div class="task-repositories">
+        <div class="label" id="new-ticket-repos-label">REPOSITORIES</div>
+        <details class="repo-picker" id="new-ticket-repo-picker">
+          <summary class="field" aria-labelledby="new-ticket-repos-label new-ticket-repo-count">
+            <span id="new-ticket-repo-count">Choose repositories</span>
+            <span class="repo-chevron" aria-hidden="true">⌄</span>
+          </summary>
+          <div class="repo-menu">
+            <input id="new-ticket-repo-search" class="field" type="search" placeholder="Search by name or path…" aria-label="Search repositories" aria-controls="new-ticket-repo-options" autocomplete="off" />
+            <div id="new-ticket-repo-results" class="settings-hint" role="status"></div>
+            <div id="new-ticket-repo-options" class="repo-options" role="group" aria-labelledby="new-ticket-repos-label"></div>
+          </div>
+        </details>
+        <div class="selected-repos" id="new-ticket-repos" aria-label="Selected repositories"></div>
+      </div>
       <div class="modal-actions">
         <button class="btn ghost" id="new-ticket-cancel">Cancel</button>
         <button class="btn amber" id="new-ticket-create">Create</button>
@@ -201,9 +214,6 @@
         <div class="cli-grid" id="setting-cli-platforms">
           <label class="repo-chip on" data-cli="claude"><span class="tick">✓</span>Claude</label>
           <label class="repo-chip" data-cli="codex"><span class="tick">✓</span>Codex</label>
-          <label class="repo-chip" data-cli="gemini"><span class="tick">✓</span>Google Gemini</label>
-          <label class="repo-chip" data-cli="copilot"><span class="tick">✓</span>GitHub Copilot</label>
-          <label class="repo-chip" data-cli="opencode"><span class="tick">✓</span>OpenCode</label>
         </div>
       </div>
 
@@ -214,6 +224,9 @@
     </div>
   </div>
 
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="terminal.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

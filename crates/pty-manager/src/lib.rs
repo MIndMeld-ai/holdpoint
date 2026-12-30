@@ -1,113 +1,381 @@
-//! PTY & Process Engine — portable-pty multiplexing & attention state machine.
-//!
-//! Owns spawning agent CLI processes inside a PTY, streaming bytes to the UI
-//! via Tauri events, and parsing output chunks into normalized agent states.
-
+//! Backend-owned interactive PTYs. Frontend attachment never owns process lifetime.
+use anyhow::{bail, Context, Result};
 use holdpoint_core::{AgentRunner, AgentState, Ticket};
-use anyhow::{Context, Result};
-use std::io::{Read, Write};
-use std::path::Path;
+use portable_pty::{Child, MasterPty, PtySize};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
 
-// ---------------------------------------------------------------------------
-// Real PTY process handling (portable-pty)
-// ---------------------------------------------------------------------------
+/// GUI apps do not necessarily inherit the user's development PATH.
+pub fn extended_path() -> std::ffi::OsString {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for path in [".local/bin", "bin", ".npm-global/bin", ".cargo/bin"] {
+            dirs.push(home.join(path));
+        }
+    }
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
 
-/// A running agent process attached to a PTY.
-pub struct LiveProcess {
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+pub fn resolve_executable(name: &str) -> Result<PathBuf> {
+    for dir in std::env::split_paths(&extended_path()) {
+        let path = dir.join(name);
+        #[cfg(windows)]
+        let path = path.with_extension("exe");
+        if !path.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path.metadata()?.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Ok(path);
+    }
+    bail!("{name} executable was not found. Install the CLI and make it available on PATH, then restart HoldPoint.")
+}
+
+pub fn runner_for(agent: &str) -> Result<Box<dyn AgentRunner>> {
+    Ok(match agent {
+        "claude" => Box::new(ClaudeCodeRunner),
+        "codex" => Box::new(CodexRunner),
+        // New adapters must define an interactive command and an authentication probe.
+        _ => bail!("Interactive sessions for '{agent}' are not supported yet. Choose Claude Code or Codex."),
+    })
+}
+
+/// Ask the installed CLI to validate its own credentials (including OS keychains).
+/// Neither credentials nor probe output are sent to the frontend or logs.
+pub fn preflight(agent: &str) -> Result<PathBuf> {
+    runner_for(agent)?;
+    let executable = resolve_executable(agent)?;
+    let (args, login): (&[&str], &str) = match agent {
+        "claude" => (&["auth", "status"], "claude auth login"),
+        "codex" => (&["login", "status"], "codex login"),
+        _ => unreachable!(),
+    };
+    let mut child = std::process::Command::new(&executable)
+        .args(args)
+        .env("PATH", extended_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Could not check CLI authentication")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(executable);
+            }
+            bail!("{agent} authentication check failed. Run `{login}` and retry. If already signed in, update the CLI to a version supporting its auth status command.");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{agent} authentication check timed out. Run `{login}` to verify your login, then retry.");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentSession {
+    pub session_id: String,
+    pub ticket_id: String,
+    pub agent: String,
+    pub worktree_path: PathBuf,
+    pub process_id: Option<u32>,
+    pub state: String,
+    pub exit_code: Option<u32>,
+    pub error: Option<String>,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+struct Output {
+    bytes: std::collections::VecDeque<u8>,
+    start: u64,
+    eof: bool,
+    info: AgentSession,
+}
+const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const READ_LIMIT: usize = 256 * 1024;
+
+struct LiveProcess {
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     writer: Box<dyn Write + Send>,
+    // Keep the master open for the whole session, including while the UI is detached.
+    master: Box<dyn MasterPty + Send>,
+    output: Arc<Mutex<Output>>,
 }
 
-impl LiveProcess {
-    /// Send raw bytes (e.g. user input or an approval) to the process stdin.
-    pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.writer.write_all(data)?;
-        self.writer.flush()?;
+#[derive(Serialize)]
+pub struct OutputBatch {
+    pub session: AgentSession,
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+    pub truncated: bool,
+    pub eof: bool,
+}
+
+#[derive(Default)]
+pub struct PtyManager {
+    sessions: HashMap<String, LiveProcess>,
+}
+
+impl PtyManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn for_ticket(&self, ticket_id: &str) -> Option<AgentSession> {
+        self.sessions
+            .values()
+            .filter_map(|s| {
+                let info = s.output.lock().unwrap().info.clone();
+                (info.ticket_id == ticket_id).then_some(info)
+            })
+            .next()
+    }
+
+    pub fn sessions(&self) -> Vec<AgentSession> {
+        self.sessions
+            .values()
+            .map(|s| s.output.lock().unwrap().info.clone())
+            .collect()
+    }
+
+    /// Idempotent task lookup prevents selection races from creating extra processes.
+    pub fn spawn(
+        &mut self,
+        agent: &str,
+        command: &[String],
+        ticket: &Ticket,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+    ) -> Result<AgentSession> {
+        if let Some(existing) = self.for_ticket(&ticket.id) {
+            return Ok(existing);
+        }
+        if command.is_empty() {
+            bail!("Empty CLI command");
+        }
+        if rows == 0 || cols == 0 {
+            bail!("Terminal dimensions must be positive");
+        }
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("Failed to open PTY")?;
+        // Acquire descriptors before spawning so setup errors cannot orphan a child.
+        let mut reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        let mut cmd = portable_pty::CommandBuilder::new(&command[0]);
+        cmd.args(&command[1..]);
+        cmd.cwd(cwd);
+        cmd.env("PATH", extended_path());
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        // A GUI launched by an automation host may inherit disabled colors.
+        // Embedded PTYs support ANSI colors regardless of the host's output mode.
+        cmd.env_remove("NO_COLOR");
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("Failed to launch {} in {}", command[0], cwd.display()))?;
+        drop(pair.slave);
+        let info = AgentSession {
+            session_id: Uuid::new_v4().to_string(),
+            ticket_id: ticket.id.clone(),
+            agent: agent.into(),
+            worktree_path: cwd.to_path_buf(),
+            process_id: child.process_id(),
+            state: "running".into(),
+            exit_code: None,
+            error: None,
+            rows,
+            cols,
+        };
+        let output = Arc::new(Mutex::new(Output {
+            bytes: Default::default(),
+            start: 0,
+            eof: false,
+            info: info.clone(),
+        }));
+        let child = Arc::new(Mutex::new(child));
+        let read_output = output.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 16384];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut out = read_output.lock().unwrap();
+                        out.bytes.extend(&buf[..n]);
+                        if out.bytes.len() > OUTPUT_LIMIT {
+                            let remove = out.bytes.len() - OUTPUT_LIMIT;
+                            out.bytes.drain(..remove);
+                            out.start += remove as u64;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_output.lock().unwrap().info.error =
+                            Some(format!("PTY read failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            read_output.lock().unwrap().eof = true;
+        });
+        let wait_child = child.clone();
+        let wait_output = output.clone();
+        std::thread::spawn(move || loop {
+            match wait_child.lock().unwrap().try_wait() {
+                Ok(Some(status)) => {
+                    let mut out = wait_output.lock().unwrap();
+                    if out.info.state != "stopped" {
+                        out.info.state = "exited".into();
+                    }
+                    out.info.exit_code = Some(status.exit_code());
+                    break;
+                }
+                Ok(None) => (),
+                Err(e) => {
+                    let mut out = wait_output.lock().unwrap();
+                    out.info.state = "error".into();
+                    out.info.error = Some(format!("Process wait failed: {e}"));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        self.sessions.insert(
+            info.session_id.clone(),
+            LiveProcess {
+                child,
+                writer,
+                master: pair.master,
+                output,
+            },
+        );
+        Ok(info)
+    }
+
+    pub fn read(&self, id: &str, offset: u64) -> Result<OutputBatch> {
+        let out = self
+            .sessions
+            .get(id)
+            .context("Unknown PTY session")?
+            .output
+            .lock()
+            .unwrap();
+        let end = out.start + out.bytes.len() as u64;
+        let cursor = offset.clamp(out.start, end);
+        let bytes: Vec<_> = out
+            .bytes
+            .iter()
+            .skip((cursor - out.start) as usize)
+            .take(READ_LIMIT)
+            .copied()
+            .collect();
+        let next = cursor + bytes.len() as u64;
+        Ok(OutputBatch {
+            session: out.info.clone(),
+            bytes,
+            offset: next,
+            truncated: offset < out.start || offset > end,
+            eof: out.eof && next == end,
+        })
+    }
+
+    pub fn write(&mut self, id: &str, data: &[u8]) -> Result<()> {
+        let session = self.sessions.get_mut(id).context("Unknown PTY session")?;
+        if session.output.lock().unwrap().info.state != "running" {
+            bail!("Agent is no longer running. Use Restart to launch it again.");
+        }
+        session.writer.write_all(data).context("PTY input failed")?;
+        session.writer.flush()?;
         Ok(())
     }
 
-    /// Terminate the child process.
-    pub fn kill(&mut self) -> Result<()> {
-        self.child.kill().ok();
-        Ok(())
-    }
-}
-
-/// PATH entries that commonly hold dev CLIs (npm globals, homebrew, cargo,
-/// user-local installs). A GUI-launched app inherits a minimal PATH, so
-/// spawned agents (`claude`, `codex`, …) would not be found without this.
-fn extended_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let extra = [
-        format!("{home}/.local/bin"),
-        format!("{home}/bin"),
-        format!("{home}/.npm-global/bin"),
-        "/opt/homebrew/bin".to_string(),
-        "/usr/local/bin".to_string(),
-    ];
-    let base = std::env::var("PATH").unwrap_or_default();
-    let mut parts: Vec<String> = extra.to_vec();
-    if !base.is_empty() {
-        parts.push(base);
-    }
-    parts.join(":")
-}
-
-/// Spawn `command` inside a new PTY whose working directory is `cwd`.
-///
-/// Output bytes are forwarded to `on_chunk` from a background reader thread.
-/// Returns a `LiveProcess` handle for writing input / killing.
-pub fn spawn_pty(
-    command: &[String],
-    cwd: &Path,
-    rows: u16,
-    cols: u16,
-    on_chunk: impl Fn(String) + Send + 'static,
-) -> Result<LiveProcess> {
-    if command.is_empty() {
-        anyhow::bail!("empty command");
-    }
-    let pty_system = portable_pty::native_pty_system();
-    let pair = pty_system
-        .openpty(portable_pty::PtySize {
+    pub fn resize(&mut self, id: &str, rows: u16, cols: u16) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            bail!("Terminal dimensions must be positive");
+        }
+        let session = self.sessions.get_mut(id).context("Unknown PTY session")?;
+        session.master.resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
-        })
-        .context("failed to open PTY")?;
-
-    let mut cmd = portable_pty::CommandBuilder::new(&command[0]);
-    for arg in &command[1..] {
-        cmd.arg(arg);
+        })?;
+        let mut out = session.output.lock().unwrap();
+        out.info.rows = rows;
+        out.info.cols = cols;
+        Ok(())
     }
-    cmd.cwd(cwd);
-    cmd.env("PATH", extended_path());
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .with_context(|| format!("failed to spawn '{}'", command[0]))?;
-    drop(pair.slave);
-
-    let mut reader = pair.master.try_clone_reader()?;
-    let writer = pair.master.take_writer()?;
-
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    on_chunk(text);
+    pub fn stop(&mut self, id: &str) -> Result<AgentSession> {
+        let session = self.sessions.get_mut(id).context("Unknown PTY session")?;
+        let mut child = session.child.lock().unwrap();
+        if child.try_wait()?.is_none() {
+            #[cfg(unix)]
+            if let Some(pid) = child.process_id() {
+                // portable-pty creates a new session/process group. Terminate only this group.
+                let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+                if result != 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    return Err(std::io::Error::last_os_error().into());
                 }
-                Err(_) => break,
             }
+            #[cfg(not(unix))]
+            child.kill()?;
+            let status = child.wait()?;
+            let mut out = session.output.lock().unwrap();
+            out.info.exit_code = Some(status.exit_code());
+            out.info.state = "stopped".into();
         }
-    });
+        Ok(session.output.lock().unwrap().info.clone())
+    }
 
-    Ok(LiveProcess { child, writer })
+    /// Explicit restart only; detaching a frontend must never call this.
+    pub fn remove(&mut self, id: &str) -> Result<()> {
+        self.stop(id)?;
+        self.sessions.remove(id);
+        Ok(())
+    }
+}
+
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        for id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+            let _ = self.stop(&id);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,12 +397,7 @@ impl AgentRunner for ClaudeCodeRunner {
             ticket.title,
             worktree_path.display()
         );
-        vec![
-            "claude".into(),
-            "--allowedTools".into(),
-            "Edit,Write,Bash(git diff:*)".into(),
-            prompt,
-        ]
+        vec!["claude".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {
@@ -192,7 +455,7 @@ impl AgentRunner for OpenCodeRunner {
             ticket.title,
             worktree_path.display()
         );
-        vec!["opencode".into(), prompt]
+        vec!["opencode".into(), "--prompt".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {
@@ -207,7 +470,6 @@ impl AgentRunner for OpenCodeRunner {
     }
 }
 
-
 /// Runner for Google Gemini CLI.
 #[derive(Debug, Clone)]
 pub struct GeminiRunner;
@@ -220,7 +482,7 @@ impl AgentRunner for GeminiRunner {
             ticket.title,
             worktree_path.display()
         );
-        vec!["gemini".into(), prompt]
+        vec!["gemini".into(), "--prompt-interactive".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {
@@ -247,7 +509,7 @@ impl AgentRunner for CopilotRunner {
             ticket.title,
             worktree_path.display()
         );
-        vec!["copilot".into(), prompt]
+        vec!["copilot".into(), "--interactive".into(), prompt]
     }
 
     fn detect_state(&self, pty_chunk: &str) -> AgentState {
@@ -262,200 +524,207 @@ impl AgentRunner for CopilotRunner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PtyManager enhancements
-// ---------------------------------------------------------------------------
-
-/// A live agent session attached to one ticket + worktree.
-#[derive(Debug, Clone)]
-pub struct AgentSession {
-    pub session_id: String,
-    pub ticket_id: String,
-    pub worktree_path: std::path::PathBuf,
-    pub state: AgentState,
-}
-
-/// Multiplexes multiple PTY sessions and tracks their attention states.
-pub struct PtyManager {
-    sessions: Vec<AgentSession>,
-    // Accumulated PTY output per session_id (for Tauri streaming)
-    output_store: std::sync::Mutex<std::collections::HashMap<String, String>>,
-}
-
-impl Default for PtyManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PtyManager {
-    pub fn new() -> Self {
-        Self { sessions: Vec::new(), output_store: std::sync::Mutex::new(std::collections::HashMap::new()) }
-    }
-
-    /// Spawn an agent in a new PTY inside the given worktree and register the session.
-    pub fn spawn(
-        &mut self,
-        runner: &dyn AgentRunner,
-        ticket: &Ticket,
-        worktree_path: &Path,
-    ) -> Result<AgentSession> {
-        let _command = runner.build_command(ticket, worktree_path);
-        let session = AgentSession {
-            session_id: ticket.id.clone(),
-            ticket_id: ticket.id.clone(),
-            worktree_path: worktree_path.to_path_buf(),
-            state: AgentState::Idle,
-        };
-        self.sessions.push(session.clone());
-        Ok(session)
-    }
-
-    /// Feed a PTY output chunk through the runner's state detector and update the session.
-    pub fn ingest_output(&mut self, session_id: &str, runner: &dyn AgentRunner, pty_chunk: &str) -> AgentState {
-        let state = runner.detect_state(pty_chunk);
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
-            session.state = state;
-        }
-        // Accumulate chunk for Tauri streaming
-        let mut store = self.output_store.lock().unwrap();
-        store.entry(session_id.to_string()).or_default().push_str(pty_chunk);
-        state
-    }
-
-    /// Register a full agent provider (provider + runner) for a given ticket.
-    pub fn register_provider(
-        &mut self,
-        provider: &dyn holdpoint_core::TicketProvider,
-        runner: &dyn AgentRunner,
-        ticket: &Ticket,
-        worktree_path: &Path,
-    ) -> Result<()> {
-        // Fetch tickets to validate the provider works.
-        let _tickets = provider.fetch_tickets()?;
-        self.spawn(runner, ticket, worktree_path)?;
-        Ok(())
-    }
-
-/// Get accumulated PTY output for a session (for Tauri streaming).
-    pub fn get_pty_output(&self, session_id: &str) -> String {
-        self.output_store.lock().unwrap().get(session_id).cloned().unwrap_or_default()
-    }
-    pub fn sessions(&self) -> &[AgentSession] {
-        &self.sessions
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Convenience constructors
-// ---------------------------------------------------------------------------
-
-/// Create a `PtyManager` pre-configured for Claude Code.
-pub fn claude_code_manager() -> PtyManager {
-    let mgr = PtyManager::new();
-    let _runner: &dyn AgentRunner = &ClaudeCodeRunner;
-    mgr
-}
-
-/// Create a `PtyManager` pre-configured for Codex CLI.
-pub fn codex_manager() -> PtyManager {
-    let mgr = PtyManager::new();
-    let _runner: &dyn AgentRunner = &CodexRunner;
-    mgr
-}
-
-/// Create a `PtyManager` pre-configured for OpenCode.
-pub fn opencode_manager() -> PtyManager {
-    let mgr = PtyManager::new();
-    let _runner: &dyn AgentRunner = &OpenCodeRunner;
-    mgr
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn claude_detects_states() {
-        let runner = ClaudeCodeRunner;
-        assert_eq!(
-            runner.detect_state("working hard"),
-            AgentState::Running
-        );
-        assert_eq!(
-            runner.detect_state("needs approval"),
-            AgentState::NeedsApproval
-        );
-        assert_eq!(
-            runner.detect_state("idle now"),
-            AgentState::Idle
-        );
-    }
-
-    #[test]
-    fn codex_detects_states() {
-        let runner = CodexRunner;
-        assert_eq!(
-            runner.detect_state("command complete"),
-            AgentState::Idle
-        );
-        assert_eq!(
-            runner.detect_state("approval required"),
-            AgentState::NeedsApproval
-        );
-        assert_eq!(
-            runner.detect_state("thinking"),
-            AgentState::Running
-        );
-    }
-
-    #[test]
-    fn opencode_detects_states() {
-        let runner = OpenCodeRunner;
-        assert_eq!(
-            runner.detect_state("pause for input"),
-            AgentState::Idle
-        );
-        assert_eq!(
-            runner.detect_state("approval required"),
-            AgentState::NeedsApproval
-        );
-        assert_eq!(
-            runner.detect_state("coding"),
-            AgentState::Running
-        );
-    }
-
-    struct DummyRunner;
-    impl AgentRunner for DummyRunner {
-        fn build_command(&self, _t: &Ticket, _w: &Path) -> Vec<String> {
-            vec!["echo".into()]
+    fn ticket(id: &str) -> Ticket {
+        Ticket {
+            id: id.into(),
+            ..Ticket::default()
         }
-        fn detect_state(&self, chunk: &str) -> AgentState {
-            if chunk.contains("needs approval") {
-                AgentState::NeedsApproval
-            } else if chunk.contains("done") {
-                AgentState::Idle
-            } else {
-                AgentState::Running
+    }
+    fn shell(manager: &mut PtyManager, id: &str, cwd: &Path) -> AgentSession {
+        manager.spawn("test", &["/bin/sh".into(), "-c".into(),
+            "stty -echo; printf '\\033[32mready\\033[0m\\n'; while IFS= read -r line; do if [ \"$line\" = size ]; then stty size; else printf 'reply:%s\\n' \"$line\"; fi; done".into()],
+            &ticket(id), cwd, 24, 80).unwrap()
+    }
+    fn wait_for(manager: &PtyManager, id: &str, needle: &str) -> OutputBatch {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let batch = manager.read(id, 0).unwrap();
+            if String::from_utf8_lossy(&batch.bytes).contains(needle) {
+                return batch;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {needle:?}; output: {:?}",
+                String::from_utf8_lossy(&batch.bytes)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn independent_ptys_preserve_identity_route_input_resize_and_stop() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let mut manager = PtyManager::new();
+        let a = shell(&mut manager, "A", a_dir.path());
+        let b = shell(&mut manager, "B", b_dir.path());
+        assert_ne!(a.session_id, b.session_id);
+        assert_ne!(a.process_id, b.process_id);
+        let initial = wait_for(&manager, &a.session_id, "ready");
+        assert!(initial.bytes.windows(5).any(|x| x == b"\x1b[32m"));
+        wait_for(&manager, &b.session_id, "ready");
+        // Reattaching a task is idempotent even when a caller supplies another command.
+        let same = manager
+            .spawn(
+                "test",
+                &["/does/not/exist".into()],
+                &ticket("A"),
+                a_dir.path(),
+                40,
+                100,
+            )
+            .unwrap();
+        assert_eq!(a.session_id, same.session_id);
+        manager.write(&a.session_id, b"first\n").unwrap();
+        wait_for(&manager, &a.session_id, "reply:first");
+        assert!(
+            !String::from_utf8_lossy(&manager.read(&b.session_id, 0).unwrap().bytes)
+                .contains("first")
+        );
+        // Independent offsets allow detaching and replaying without changing the process.
+        let replay = manager.read(&a.session_id, initial.offset).unwrap();
+        assert!(String::from_utf8_lossy(&replay.bytes).contains("reply:first"));
+        assert_eq!(manager.for_ticket("A").unwrap().process_id, a.process_id);
+        manager.resize(&b.session_id, 39, 101).unwrap();
+        manager.write(&b.session_id, b"size\n").unwrap();
+        wait_for(&manager, &b.session_id, "39 101");
+        manager.stop(&a.session_id).unwrap();
+        assert!(manager.write(&a.session_id, b"no\n").is_err());
+        manager.write(&b.session_id, b"still-alive\n").unwrap();
+        wait_for(&manager, &b.session_id, "reply:still-alive");
+        assert_eq!(manager.for_ticket("B").unwrap().state, "running");
+    }
+    #[test]
+    fn real_cwd_raw_utf8_and_exit_status() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut manager = PtyManager::new();
+        let session = manager
+            .spawn(
+                "test",
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "pwd; printf '\\342'; sleep 0.05; printf '\\234\\223'; exit 7".into(),
+                ],
+                &ticket("utf8"),
+                cwd.path(),
+                24,
+                80,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let batch = manager.read(&session.session_id, 0).unwrap();
+            if batch.eof && batch.session.state == "exited" {
+                let text = String::from_utf8(batch.bytes).unwrap();
+                assert!(text.contains(cwd.path().canonicalize().unwrap().to_str().unwrap()));
+                assert!(text.contains('✓'));
+                assert_eq!(batch.session.exit_code, Some(7));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn spawn_failure_and_invalid_session_are_errors() {
+        let mut manager = PtyManager::new();
+        assert!(manager
+            .spawn(
+                "test",
+                &["/does/not/exist".into()],
+                &ticket("bad"),
+                Path::new("/tmp"),
+                24,
+                80
+            )
+            .is_err());
+        assert!(manager.sessions().is_empty());
+        assert!(manager.write("missing", b"x").is_err());
+        assert!(manager.resize("missing", 24, 80).is_err());
+        assert!(manager.stop("missing").is_err());
+        assert!(runner_for("imaginary").is_err());
+        assert!(resolve_executable("holdpoint-definitely-missing-cli").is_err());
+    }
+    #[test]
+    fn runners_use_interactive_entrypoints_and_preserve_approval_prompts() {
+        for name in ["claude", "codex"] {
+            let cmd = runner_for(name)
+                .unwrap()
+                .build_command(&ticket("A"), Path::new("/tmp/wt"));
+            assert_eq!(cmd[0], name);
+            assert_eq!(cmd.len(), 2);
+            assert!(cmd[1].contains("/tmp/wt"));
+        }
+    }
+}
+
+/// Opt-in local integration check: starts both installed TUIs without a task prompt,
+/// verifies their PTYs remain alive, and stops both. Never sends approval input.
+#[cfg(all(test, unix))]
+mod installed_cli_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed Claude Code and Codex CLIs and access to their user configuration"]
+    fn installed_clis_open_independent_interactive_ptys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manager = PtyManager::new();
+        let mut sessions = Vec::new();
+        for agent in ["claude", "codex"] {
+            let cwd = temp.path().join(agent);
+            std::fs::create_dir(&cwd).unwrap();
+            let executable = resolve_executable(agent).unwrap();
+            let session = manager
+                .spawn(
+                    agent,
+                    &[executable.to_string_lossy().into_owned()],
+                    &Ticket {
+                        id: agent.into(),
+                        ..Default::default()
+                    },
+                    &cwd,
+                    30,
+                    100,
+                )
+                .unwrap();
+            sessions.push(session);
+        }
+        assert_ne!(sessions[0].process_id, sessions[1].process_id);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for session in &sessions {
+            loop {
+                let batch = manager.read(&session.session_id, 0).unwrap();
+                assert_eq!(
+                    batch.session.state, "running",
+                    "{} exited before interactive startup",
+                    session.agent
+                );
+                if !batch.bytes.is_empty() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{} produced no terminal output",
+                    session.agent
+                );
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
-    }
-
-    #[test]
-    fn spawn_and_ingest_tracks_state() {
-        let mut mgr = PtyManager::new();
-        let ticket = Ticket::default();
-        let runner = DummyRunner;
-        let session = mgr.spawn(&runner, &ticket, Path::new("/tmp/wt")).unwrap();
-        assert_eq!(session.state, AgentState::Idle);
+        std::thread::sleep(Duration::from_secs(2));
+        for session in &sessions {
+            assert_eq!(
+                manager.for_ticket(&session.ticket_id).unwrap().state,
+                "running"
+            );
+        }
+        manager.stop(&sessions[0].session_id).unwrap();
         assert_eq!(
-            mgr.ingest_output(&session.session_id, &runner, "working hard"),
-            AgentState::Running
+            manager.for_ticket(&sessions[1].ticket_id).unwrap().state,
+            "running"
         );
-        assert_eq!(
-            mgr.ingest_output(&session.session_id, &runner, "needs approval"),
-            AgentState::NeedsApproval
-        );
+        manager.stop(&sessions[1].session_id).unwrap();
     }
 }

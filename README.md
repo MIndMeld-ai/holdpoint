@@ -1,35 +1,30 @@
 # HoldPoint
 
-Open-source, Linux-first developer workspace written in **Rust** that connects real issue trackers (Jira, GitHub Issues, Linear, Local Markdown) with isolated CLI coding agents via pseudo-terminal (PTY) sessions.
+A Rust/Tauri workspace connecting issue trackers and local tasks to isolated Git worktrees and embedded interactive CLI terminals.
 
-## Architecture
+Each task runs its own Claude Code or Codex process in a real `portable-pty` session. Locally bundled xterm.js renders its terminal inside HoldPoint. Task switching keeps each process and terminal alive; Stop and Restart control the selected task explicitly.
 
-| Layer | Stack | Responsibility |
-|---|---|---|
-| Frontend UI | Existing HTML/JS (Tauri WebView) + xterm.js | Split-pane ticket queue, attention badges, agent selector, terminal view |
-| IPC Bridge | Tauri Commands & Event Streams | Low-latency PTY byte streaming and state change events |
-| PTY & Process Engine | tokio + portable-pty | Async process spawning, resize handling, prompt/idle state machine |
-| Workspace Manager | git2 (or structured git CLI wrapper) | Worktree creation, `.holdpoint.toml` bootstrap execution, diff summary, cleanup |
-| State & Config | rusqlite (or sqlx) + serde / toml | Session persistence, crash recovery, user/repo TOML configuration |
+## Run
+
+1. Install Rust, Tauri's platform prerequisites, and the Tauri 2 CLI (`cargo install tauri-cli --version '^2'`).
+2. Install and authenticate your agents with `claude auth login` and/or `codex login`.
+3. Configure `.holdpoint.toml` for your repositories, base branch, and worktree location.
+4. From this workspace, run `cargo tauri dev`.
+5. Create a task and select its CLI agent. Type and answer approvals directly in its terminal.
+
+Set `HOLDPOINT_WORKSPACE` to use a different workspace root. Opening `ui/index.html` in a browser provides a UI preview; interactive sessions require the desktop backend.
+
+Terminal assets are checked in for offline use. To refresh them from the pinned packages, run `npm ci --ignore-scripts` followed by `npm run vendor`.
+
+## Architecture and verification
+
+See [terminal sessions](docs/terminal-sessions.md) for process ownership, IPC, reconnection, recovery limits, and desktop acceptance checks.
+
+```sh
+cargo test --workspace --offline
+npm test
+```
 
 ## Screenshot
+
 ![Screenshot](holdpoint_screenshot.png)
-
-## Roadmap
-
-See [PROJECT_PLAN.md](PROJECT_PLAN.md) for phases.
-
-## Quickstart
-
-1. Place a `.holdpoint.toml` at the repository root (see below).
-2. Run `cargo run --workspace` to launch the Tauri desktop app.
-3. Open the existing `ui/` page in your browser.
-
-## .holdpoint.toml
-
-```toml
-[workspace]
-
-[workspace.package]
-members = ["core", "pty-manager", "worktree", "providers", "storage", "src-tauri"]
-```

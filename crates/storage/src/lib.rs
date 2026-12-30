@@ -43,22 +43,31 @@ impl SessionStore {
         agent: &str,
         state: &str,
     ) -> Result<()> {
-        self.conn.execute(
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM sessions WHERE ticket_id = ?1 AND session_id <> ?2",
+            rusqlite::params![ticket_id, session_id],
+        )?;
+        transaction.execute(
             "INSERT INTO sessions (session_id, ticket_id, worktree_path, agent, state, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
              ON CONFLICT(session_id) DO UPDATE SET
+                 ticket_id = excluded.ticket_id,
+                 worktree_path = excluded.worktree_path,
+                 agent = excluded.agent,
                  state = excluded.state,
                  updated_at = excluded.updated_at",
             rusqlite::params![session_id, ticket_id, worktree_path, agent, state],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
     /// List all persisted sessions (for crash-recovery restore).
     pub fn list_sessions(&self) -> Result<Vec<(String, String, String, String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, ticket_id, worktree_path, agent, state FROM sessions",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session_id, ticket_id, worktree_path, agent, state FROM sessions")?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -119,8 +128,8 @@ pub mod config {
         }
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed reading {}", path.display()))?;
-        let cfg: HoldpointToml = toml::from_str(&raw)
-            .with_context(|| format!("failed parsing {}", path.display()))?;
+        let cfg: HoldpointToml =
+            toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
         Ok(cfg)
     }
 }
@@ -130,11 +139,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restart_replaces_previous_session_metadata_for_only_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        {
+            let store = SessionStore::open(&path).unwrap();
+            store
+                .save_session("old", "A", "/tmp/a", "claude", "running")
+                .unwrap();
+            store
+                .save_session("b", "B", "/tmp/b", "claude", "running")
+                .unwrap();
+            store
+                .save_session("new", "A", "/tmp/a", "codex", "running")
+                .unwrap();
+        }
+        let store = SessionStore::open(path).unwrap();
+        let sessions = store.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(!sessions.iter().any(|s| s.0 == "old"));
+        assert!(sessions.iter().any(|s| s.0 == "new" && s.3 == "codex"));
+        assert!(sessions.iter().any(|s| s.0 == "b"));
+    }
+
+    #[test]
     fn saves_and_lists_sessions() {
         let db = tempfile::tempdir().unwrap();
         let store = SessionStore::open(db.path().join("test.db")).unwrap();
-        store.save_session("s1", "ENG-1", "/tmp/wt", "claude", "running").unwrap();
-        store.save_session("s1", "ENG-1", "/tmp/wt", "claude", "idle").unwrap();
+        store
+            .save_session("s1", "ENG-1", "/tmp/wt", "claude", "running")
+            .unwrap();
+        store
+            .save_session("s1", "ENG-1", "/tmp/wt", "claude", "idle")
+            .unwrap();
         let sessions = store.list_sessions().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].4, "idle");
