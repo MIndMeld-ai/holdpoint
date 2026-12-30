@@ -16,6 +16,11 @@ struct AppState {
     // Serializes creation/restart and worktree preparation without blocking terminal IO.
     launches: Mutex<()>,
 }
+struct TaskWorktree {
+    name: String,
+    manager: worktree::WorktreeManager,
+}
+
 impl AppState {
     fn provider(&self) -> CommandResult<Box<dyn holdpoint_core::TicketProvider>> {
         providers::create_provider(&self.root).map_err(error)
@@ -29,6 +34,48 @@ impl AppState {
             .map_err(error)?
             .parse()
             .map_err(error)
+    }
+    fn task_worktrees(&self, ticket_id: &str) -> CommandResult<(Ticket, Vec<TaskWorktree>)> {
+        let ticket = self
+            .provider()?
+            .fetch_tickets()
+            .map_err(error)?
+            .into_iter()
+            .find(|t| t.id == ticket_id)
+            .ok_or("Task no longer exists")?;
+        if ticket.id.is_empty()
+            || !ticket
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(
+                "Task ID must contain only letters, numbers, underscores and hyphens".into(),
+            );
+        }
+        let config = worktree::load_config(&self.root).map_err(error)?;
+        let root = worktree::worktrees_root(&self.root, &config.worktree_dir);
+        let repos = if ticket.repos.is_empty() {
+            vec![".".into()]
+        } else {
+            ticket.repos.clone()
+        };
+        let mut names = std::collections::HashSet::new();
+        let mut worktrees = Vec::new();
+        for repo in repos {
+            let source = self.root.join(repo).canonicalize().map_err(error)?;
+            let name = source
+                .file_name()
+                .ok_or("Invalid repository path")?
+                .to_string_lossy()
+                .into_owned();
+            if !names.insert(name.clone()) {
+                return Err("Selected repositories must have distinct directory names".into());
+            }
+            let manager = worktree::WorktreeManager::new(&source, root.join(&name));
+            worktrees.push(TaskWorktree { name, manager });
+        }
+        Ok((ticket, worktrees))
     }
     fn persist(&self, s: &AgentSession) -> CommandResult<()> {
         self.store
@@ -50,31 +97,11 @@ fn fetch_tickets(state: State<AppState>) -> CommandResult<Vec<Ticket>> {
     state.provider()?.fetch_tickets().map_err(error)
 }
 #[tauri::command]
-fn create_ticket(
-    state: State<AppState>,
-    title: String,
-    description: String,
-    repos: Vec<String>,
-    components: Vec<String>,
-    sizing: Option<String>,
-    sprint: Option<String>,
-    agent: Option<String>,
-) -> CommandResult<Ticket> {
-    if let Some(ref agent) = agent {
+fn create_ticket(state: State<AppState>, draft: TicketDraft) -> CommandResult<Ticket> {
+    if let Some(ref agent) = draft.agent {
         pty_manager::runner_for(agent).map_err(error)?;
     }
-    state
-        .provider()?
-        .create_ticket(&TicketDraft {
-            title,
-            description,
-            repos,
-            components,
-            sizing,
-            sprint,
-            agent,
-        })
-        .map_err(error)
+    state.provider()?.create_ticket(&draft).map_err(error)
 }
 #[tauri::command]
 fn set_ticket_agent(state: State<AppState>, id: String, agent: String) -> CommandResult<()> {
@@ -224,48 +251,18 @@ async fn spawn_agent(
         }
         // Validate before stopping the previous process or creating worktrees.
         let executable = pty_manager::preflight(&agent).map_err(|e| format!("{e:#}"))?;
-        let ticket = state
-            .provider()?
-            .fetch_tickets()
-            .map_err(error)?
-            .into_iter()
-            .find(|t| t.id == ticket_id)
-            .ok_or("Task no longer exists")?;
-        if ticket.id.is_empty()
-            || !ticket
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(
-                "Task ID must contain only letters, numbers, underscores and hyphens".into(),
-            );
-        }
+        let (ticket, worktrees) = state.task_worktrees(&ticket_id)?;
         let config = worktree::load_config(&state.root).map_err(error)?;
-        let root = worktree::worktrees_root(&state.root, &config.worktree_dir);
-        let repos = if ticket.repos.is_empty() {
-            vec![".".into()]
-        } else {
-            ticket.repos.clone()
-        };
+        let branch =
+            worktree::render_branch_template(&config.branch_template, &ticket.id, &ticket.title);
         let mut paths = Vec::new();
-        let mut repo_names = std::collections::HashSet::new();
-        for repo in repos {
-            let repo = state.root.join(repo).canonicalize().map_err(error)?;
-            let name = repo.file_name().ok_or("Invalid repository path")?;
-            if !repo_names.insert(name.to_os_string()) {
-                return Err("Selected repositories must have distinct directory names".into());
-            }
-            let manager = worktree::WorktreeManager::new(&repo, root.join(name));
-            let branch = worktree::render_branch_template(
-                &config.branch_template,
-                &ticket.id,
-                &ticket.title,
+        for worktree in worktrees {
+            paths.push(
+                worktree
+                    .manager
+                    .create_for_ticket(&ticket, &branch)
+                    .map_err(|e| format!("{e:#}"))?,
             );
-            let path = manager
-                .create_for_ticket(&ticket, &branch)
-                .map_err(|e| format!("{e:#}"))?;
-            paths.push(path);
         }
         let cwd = paths.first().ok_or("No repository selected")?;
         let runner = pty_manager::runner_for(&agent).map_err(error)?;
@@ -353,6 +350,76 @@ fn restore_sessions(state: State<AppState>) -> CommandResult<Vec<AgentSession>> 
     }
     Ok(sessions)
 }
+#[derive(Serialize)]
+struct RepositoryChanges {
+    name: String,
+    path: PathBuf,
+    files: Vec<worktree::diff::ChangedFile>,
+    error: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn list_task_changes(
+    app: tauri::AppHandle,
+    ticket_id: String,
+) -> CommandResult<Vec<RepositoryChanges>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (ticket, worktrees) = state.task_worktrees(&ticket_id)?;
+        Ok(worktrees
+            .into_iter()
+            .map(|worktree| {
+                let path = worktree.manager.worktree_path(&ticket.id);
+                let changes = worktree
+                    .manager
+                    .existing_for_ticket(&ticket.id)
+                    .and_then(|path| worktree::diff::list_changes(&path));
+                match changes {
+                    Ok(files) => RepositoryChanges {
+                        name: worktree.name,
+                        path,
+                        files,
+                        error: None,
+                    },
+                    Err(e) => RepositoryChanges {
+                        name: worktree.name,
+                        path,
+                        files: Vec::new(),
+                        error: Some(format!("{e:#}")),
+                    },
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn read_task_diff(
+    app: tauri::AppHandle,
+    ticket_id: String,
+    repository: String,
+    path: String,
+    layer: worktree::diff::ChangeLayer,
+) -> CommandResult<worktree::diff::FileDiff> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (ticket, worktrees) = state.task_worktrees(&ticket_id)?;
+        let worktree = worktrees
+            .into_iter()
+            .find(|w| w.name == repository)
+            .ok_or("Repository is not assigned to this task")?;
+        let root = worktree
+            .manager
+            .existing_for_ticket(&ticket.id)
+            .map_err(|e| format!("{e:#}"))?;
+        worktree::diff::file_diff(&root, &path, layer).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(error)?
+}
+
 fn workspace_root() -> PathBuf {
     if let Some(path) = std::env::var_os("HOLDPOINT_WORKSPACE") {
         return PathBuf::from(path);
@@ -365,6 +432,37 @@ fn workspace_root() -> PathBuf {
 }
 fn main() {
     tauri::Builder::default()
+        .menu(|app| {
+            use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem};
+            let menu = Menu::default(app)?;
+            let about = PredefinedMenuItem::about(
+                app,
+                Some("About HoldPoint"),
+                Some(AboutMetadata {
+                    name: Some("HoldPoint".into()),
+                    version: Some(app.package_info().version.to_string()),
+                    comments: Some("A workspace for interactive CLI coding agents".into()),
+                    website: Some("https://github.com/MIndMeld-ai/holdpoint".into()),
+                    icon: Some(tauri::include_image!("icons/128x128@2x.png")),
+                    ..Default::default()
+                }),
+            )?;
+            // Keep Tauri's standard Edit/Window menus and native keyboard shortcuts.
+            #[cfg(target_os = "macos")]
+            let submenu = menu
+                .items()?
+                .first()
+                .and_then(|item| item.as_submenu().cloned());
+            #[cfg(not(target_os = "macos"))]
+            let submenu = menu
+                .get(tauri::menu::HELP_SUBMENU_ID)
+                .and_then(|item| item.as_submenu().cloned());
+            if let Some(submenu) = submenu {
+                submenu.remove_at(0)?;
+                submenu.insert(&about, 0)?;
+            }
+            Ok(menu)
+        })
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
@@ -399,7 +497,9 @@ fn main() {
             send_pty_input,
             resize_pty,
             stop_agent,
-            restore_sessions
+            restore_sessions,
+            list_task_changes,
+            read_task_diff
         ])
         .build(tauri::generate_context!())
         .expect("error building HoldPoint")

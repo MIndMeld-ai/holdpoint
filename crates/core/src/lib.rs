@@ -217,26 +217,34 @@ pub trait TicketProvider: Send + Sync + std::any::Any {
     /// Providers without write support return an error.
     fn create_ticket(&self, draft: &TicketDraft) -> Result<Ticket> {
         let _ = draft;
-        Err(anyhow::anyhow!("create_ticket is not supported by this provider"))
+        Err(anyhow::anyhow!(
+            "create_ticket is not supported by this provider"
+        ))
     }
 
     /// Create a sprint on the provider and return it.
     /// Providers without sprint write support return an error.
     fn create_sprint(&self, draft: &SprintDraft) -> Result<Sprint> {
         let _ = draft;
-        Err(anyhow::anyhow!("create_sprint is not supported by this provider"))
+        Err(anyhow::anyhow!(
+            "create_sprint is not supported by this provider"
+        ))
     }
 
     /// Update an existing sprint in place (matched by id).
     fn update_sprint(&self, sprint: &Sprint) -> Result<()> {
         let _ = sprint;
-        Err(anyhow::anyhow!("update_sprint is not supported by this provider"))
+        Err(anyhow::anyhow!(
+            "update_sprint is not supported by this provider"
+        ))
     }
 
     /// Delete a sprint by id.
     fn delete_sprint(&self, id: &str) -> Result<()> {
         let _ = id;
-        Err(anyhow::anyhow!("delete_sprint is not supported by this provider"))
+        Err(anyhow::anyhow!(
+            "delete_sprint is not supported by this provider"
+        ))
     }
 
     /// True when sprints can be fully managed (created, edited, deleted)

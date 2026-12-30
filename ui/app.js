@@ -186,6 +186,7 @@ let sprintsEditable = false;  // full CRUD only on the local provider
 let editingSprintId = null;    // sprint form: null = creating
 let selectedId = null;
 let terminalWorkspace;
+let diffViewer;
 const taskSessions = new Map();
 let currentFilter = 'all';
 const ticketMeta = {};     // ticket_id -> { agent, state }
@@ -665,7 +666,7 @@ async function createNewTicket() {
 
   if (hasTauri()) {
     try {
-      const created = await invoke('create_ticket', {
+      const created = await invoke('create_ticket', { draft: {
         title,
         description: desc,
         repos,
@@ -673,7 +674,7 @@ async function createNewTicket() {
         sizing,
         sprint,
         agent
-      });
+      } });
       closeNewTicketModal();
       await loadTickets();
       // Remote providers may not persist a local CLI preference in their ticket fields.
@@ -701,6 +702,7 @@ async function createNewTicket() {
 
 async function selectTicket(id) {
   selectedId = id;
+  el('diff-btn').disabled = false;
   const t = tickets.find((x) => x.id === id);
   if (!t) return;
   const session = taskSessions.get(id);
@@ -772,7 +774,12 @@ filterTabsEl.addEventListener('click', (e) => {
 
 el('stop-btn').addEventListener('click', stopAgent);
 el('restart-btn').addEventListener('click', restartAgent);
-el('diff-btn').addEventListener('click', () => termLine('› diff viewer not wired yet', 'line-muted'));
+el('diff-btn').addEventListener('click', () => {
+  const task = tickets.find((ticket) => ticket.id === selectedId);
+  if (!task) return;
+  if (!hasTauri()) { termLine('The diff viewer requires the HoldPoint desktop app.'); return; }
+  diffViewer?.open(task.id, task.title);
+});
 
 addTicketBtn.addEventListener('click', openNewTicketModal);
 el('new-ticket-cancel').addEventListener('click', closeNewTicketModal);
@@ -873,6 +880,11 @@ settingTicketing.addEventListener('change', syncSoloSprintsRow);
 
 (async () => {
   renderTickets();
+  if (typeof TaskDiffViewer !== 'undefined') {
+    diffViewer = new TaskDiffViewer({ root: el('diff-modal'), invoke,
+      onClose: () => { if (terminalWorkspace?.current()) terminalWorkspace.focus(); else el('diff-btn').focus(); }
+    });
+  }
   if (hasTauri() && window.Terminal && window.FitAddon) {
     terminalWorkspace = new TerminalWorkspace({
       host: terminalEl, invoke, Terminal: window.Terminal, FitAddon: window.FitAddon.FitAddon,

@@ -7,14 +7,17 @@
 pub use holdpoint_core::TicketProvider;
 
 use anyhow::{bail, Context, Result};
-use holdpoint_core::{Ticket, TicketStatus, TicketDetail, TicketComment, ProviderKind, Sprint, SprintDraft, SprintState, TicketDraft};
-use chrono::Utc;
-use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::env;
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
+use chrono::Utc;
+use holdpoint_core::{
+    ProviderKind, Sprint, SprintDraft, SprintState, Ticket, TicketComment, TicketDetail,
+    TicketDraft, TicketStatus,
+};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Local Markdown provider — zero-config tickets from `.md` files.
@@ -87,11 +90,14 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
         }
         let content = self.read_file(id)?;
         let mut lines = content.lines();
-        let title = lines.next().map(|l| {
-            let t = l.trim();
-            let t = t.strip_prefix("# ").unwrap_or(t);
-            t.trim().to_string()
-        }).unwrap_or_else(|| id.to_string());
+        let title = lines
+            .next()
+            .map(|l| {
+                let t = l.trim();
+                let t = t.strip_prefix("# ").unwrap_or(t);
+                t.trim().to_string()
+            })
+            .unwrap_or_else(|| id.to_string());
         let mut description = String::new();
         let mut comments = Vec::new();
         for line in lines {
@@ -111,7 +117,11 @@ impl holdpoint_core::TicketProvider for LocalMarkdownProvider {
             }
         }
         let ticket = local_ticket_from_content(id, &content, title);
-        Ok(Some(TicketDetail { ticket, description, comments }))
+        Ok(Some(TicketDetail {
+            ticket,
+            description,
+            comments,
+        }))
     }
 
     fn transition_status(&self, _id: &str, _status: &str) -> Result<()> {
@@ -193,7 +203,7 @@ const META_KEYS: &[&str] = &["repos", "sprint", "sizing", "components", "agent"]
 /// True when the line is a `key: value` metadata line HoldPoint understands.
 fn is_metadata_line(trimmed: &str) -> bool {
     let key = trimmed.split(':').next().unwrap_or("").trim();
-    META_KEYS.iter().any(|k| *k == key)
+    META_KEYS.contains(&key)
 }
 
 /// Parse the first metadata value for `key` from a markdown ticket file.
@@ -290,7 +300,11 @@ fn slugify(s: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() { "sprint".to_string() } else { slug }
+    if slug.is_empty() {
+        "sprint".to_string()
+    } else {
+        slug
+    }
 }
 
 /// Read the raw `sprints.md` content (empty string when absent).
@@ -325,8 +339,7 @@ pub fn write_local_sprints(tickets_dir: &std::path::Path, sprints: &[Sprint]) ->
         }
     }
     let path = tickets_dir.join("sprints.md");
-    std::fs::write(&path, out)
-        .with_context(|| format!("failed writing {}", path.display()))
+    std::fs::write(&path, out).with_context(|| format!("failed writing {}", path.display()))
 }
 
 /// Parse the optional `repos:` metadata line from a markdown ticket file.
@@ -339,7 +352,11 @@ pub fn parse_repos(content: &str) -> Vec<String> {
 pub fn resolve_tickets_dir(repo_root: &std::path::Path) -> std::path::PathBuf {
     if let Ok(dir) = env::var("HOLDPOINT_TICKETS_DIR") {
         let p = std::path::PathBuf::from(dir);
-        return if p.is_absolute() { p } else { repo_root.join(p) };
+        return if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
     }
     let config_path = repo_root.join(".holdpoint.toml");
     if let Ok(raw) = std::fs::read_to_string(&config_path) {
@@ -350,7 +367,11 @@ pub fn resolve_tickets_dir(repo_root: &std::path::Path) -> std::path::PathBuf {
                 .and_then(|s| s.as_str())
             {
                 let p = std::path::PathBuf::from(dir);
-                return if p.is_absolute() { p } else { repo_root.join(p) };
+                return if p.is_absolute() {
+                    p
+                } else {
+                    repo_root.join(p)
+                };
             }
         }
     }
@@ -407,7 +428,12 @@ fn next_local_id(tickets_dir: &std::path::Path) -> Result<String> {
     let mut max = 0u32;
     if let Ok(entries) = std::fs::read_dir(tickets_dir) {
         for entry in entries.flatten() {
-            let stem = entry.path().file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let stem = entry
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             if let Some(rest) = stem.strip_prefix("LOCAL-") {
                 if let Ok(n) = rest.parse::<u32>() {
                     max = max.max(n);
@@ -431,11 +457,7 @@ pub fn set_local_ticket_repos(
 }
 
 /// Set the preferred CLI agent on a local markdown ticket.
-pub fn set_local_ticket_agent(
-    tickets_dir: &std::path::Path,
-    id: &str,
-    agent: &str,
-) -> Result<()> {
+pub fn set_local_ticket_agent(tickets_dir: &std::path::Path, id: &str, agent: &str) -> Result<()> {
     set_local_ticket_field(tickets_dir, id, "agent", Some(agent))
 }
 
@@ -512,26 +534,42 @@ impl GitHubIssuesProvider {
             .context("GITHUB_REPO env var is required for GitHubIssuesProvider")?;
         let token = env::var("GITHUB_TOKEN")
             .context("GITHUB_TOKEN env var is required for GitHubIssuesProvider")?;
-        let base_url = env::var("GITHUB_BASE_URL").unwrap_or_else(|_| "https://api.github.com".to_string());
+        let base_url =
+            env::var("GITHUB_BASE_URL").unwrap_or_else(|_| "https://api.github.com".to_string());
 
         let client = Client::builder()
             .user_agent("holdpoint")
             .build()
             .context("failed to build GitHub HTTP client")?;
 
-        Ok(Self { client, owner, repo, base_url, token })
+        Ok(Self {
+            client,
+            owner,
+            repo,
+            base_url,
+            token,
+        })
     }
 
     fn issues_url(&self) -> String {
-        format!("{}/repos/{}/{}/issues", self.base_url, self.owner, self.repo)
+        format!(
+            "{}/repos/{}/{}/issues",
+            self.base_url, self.owner, self.repo
+        )
     }
 
     fn issue_url(&self, id: &str) -> String {
-        format!("{}/repos/{}/{}/issues/{}", self.base_url, self.owner, self.repo, id)
+        format!(
+            "{}/repos/{}/{}/issues/{}",
+            self.base_url, self.owner, self.repo, id
+        )
     }
 
     fn milestones_url(&self) -> String {
-        format!("{}/repos/{}/{}/milestones", self.base_url, self.owner, self.repo)
+        format!(
+            "{}/repos/{}/{}/milestones",
+            self.base_url, self.owner, self.repo
+        )
     }
 }
 
@@ -602,7 +640,12 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
         let mut tickets = Vec::new();
         for issue in issues {
             // Skip pull requests (GitHub returns PRs in the issues endpoint)
-            if issue.html_url.as_ref().map(|u| u.contains("/pull/")).unwrap_or(false) {
+            if issue
+                .html_url
+                .as_ref()
+                .map(|u| u.contains("/pull/"))
+                .unwrap_or(false)
+            {
                 continue;
             }
             tickets.push(Ticket {
@@ -675,16 +718,14 @@ impl holdpoint_core::TicketProvider for GitHubIssuesProvider {
         };
 
         self.client
-            .patch(&self.issue_url(id))
+            .patch(self.issue_url(id))
             .header("Authorization", format!("token {}", self.token))
             .json(&serde_json::json!({ "state": state }))
             .send()
             .with_context(|| format!("failed to transition GitHub issue {id} to {state}"))?
             .error_for_status()
             .with_context(|| {
-                format!(
-                    "GitHub API returned error transitioning issue {id} to {state}"
-                )
+                format!("GitHub API returned error transitioning issue {id} to {state}")
             })?;
         Ok(())
     }
@@ -812,8 +853,8 @@ impl JiraProvider {
             .context("JIRA_BASE_URL env var is required for JiraProvider")?;
         let project_key = env::var("JIRA_PROJECT_KEY")
             .context("JIRA_PROJECT_KEY env var is required for JiraProvider")?;
-        let email = env::var("JIRA_EMAIL")
-            .context("JIRA_EMAIL env var is required for JiraProvider")?;
+        let email =
+            env::var("JIRA_EMAIL").context("JIRA_EMAIL env var is required for JiraProvider")?;
         let api_token = env::var("JIRA_API_TOKEN")
             .context("JIRA_API_TOKEN env var is required for JiraProvider")?;
         let board_id = env::var("JIRA_BOARD_ID").ok().filter(|s| !s.is_empty());
@@ -823,7 +864,14 @@ impl JiraProvider {
             .build()
             .context("failed to build Jira HTTP client")?;
 
-        Ok(Self { client, base_url, project_key, email, api_token, board_id })
+        Ok(Self {
+            client,
+            base_url,
+            project_key,
+            email,
+            api_token,
+            board_id,
+        })
     }
 
     fn auth_header(&self) -> String {
@@ -894,8 +942,14 @@ impl holdpoint_core::TicketProvider for JiraProvider {
         let jql = format!("project = {} ORDER BY created DESC", self.project_key);
         let response: JiraSearchResponse = self
             .client
-            .get(&self.search_url())
-            .header("Authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))))
+            .get(self.search_url())
+            .header(
+                "Authorization",
+                format!(
+                    "Basic {}",
+                    BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))
+                ),
+            )
             .query(&[("jql", jql.as_str()), ("maxResults", "100")])
             .send()
             .with_context(|| format!("failed to search Jira issues at {}", self.search_url()))?
@@ -931,8 +985,14 @@ impl holdpoint_core::TicketProvider for JiraProvider {
     fn get_ticket_detail(&self, id: &str) -> Result<Option<TicketDetail>> {
         let issue: JiraIssue = self
             .client
-            .get(&self.issue_url(id))
-            .header("Authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))))
+            .get(self.issue_url(id))
+            .header(
+                "Authorization",
+                format!(
+                    "Basic {}",
+                    BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))
+                ),
+            )
             .send()
             .with_context(|| format!("failed to fetch Jira issue {id}"))?
             .error_for_status()
@@ -1000,7 +1060,7 @@ impl holdpoint_core::TicketProvider for JiraProvider {
             BASE64_STANDARD.encode(format!("{}:{}", self.email, self.api_token))
         );
         self.client
-            .patch(&self.issue_url(id))
+            .patch(self.issue_url(id))
             .header("Authorization", auth_header)
             .json(&serde_json::json!({
                 "fields": { "status": { "name": status_name } }
@@ -1009,18 +1069,15 @@ impl holdpoint_core::TicketProvider for JiraProvider {
             .with_context(|| format!("failed to transition Jira issue {id} to {status_name}"))?
             .error_for_status()
             .with_context(|| {
-                format!(
-                    "Jira API returned error transitioning issue {id} to {status_name}"
-                )
+                format!("Jira API returned error transitioning issue {id} to {status_name}")
             })?;
         Ok(())
     }
 
     fn fetch_sprints(&self) -> Result<Vec<Sprint>> {
-        let board_id = self
-            .board_id
-            .as_deref()
-            .context("JIRA_BOARD_ID (or [provider].jira_board_id) is required to list Jira sprints")?;
+        let board_id = self.board_id.as_deref().context(
+            "JIRA_BOARD_ID (or [provider].jira_board_id) is required to list Jira sprints",
+        )?;
         let url = self.board_sprint_url(board_id);
         #[derive(Deserialize)]
         struct JiraSprintPage {
@@ -1185,14 +1242,19 @@ impl LinearProvider {
     pub fn new() -> Result<Self> {
         let token = env::var("LINEAR_API_TOKEN")
             .context("LINEAR_API_TOKEN env var is required for LinearProvider")?;
-        let api_url = env::var("LINEAR_API_URL").unwrap_or_else(|_| "https://api.linear.app/graphql".to_string());
+        let api_url = env::var("LINEAR_API_URL")
+            .unwrap_or_else(|_| "https://api.linear.app/graphql".to_string());
 
         let client = Client::builder()
             .user_agent("holdpoint")
             .build()
             .context("failed to build Linear HTTP client")?;
 
-        Ok(Self { client, api_url, token })
+        Ok(Self {
+            client,
+            api_url,
+            token,
+        })
     }
 
     /// Resolve the first team's id (Linear requires a teamId on creation).
@@ -1220,7 +1282,9 @@ impl LinearProvider {
             .client
             .post(&self.api_url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .json(&LinearGraphQLRequest { query: teams_query.to_string() })
+            .json(&LinearGraphQLRequest {
+                query: teams_query.to_string(),
+            })
             .send()
             .context("failed to query Linear teams")?
             .error_for_status()
@@ -1228,7 +1292,14 @@ impl LinearProvider {
             .json()
             .context("failed to parse Linear GraphQL response")?;
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         response
             .data
@@ -1278,7 +1349,8 @@ struct LinearIssue {
     title: String,
     state: LinearState,
     url: String,
-    createdAt: Option<String>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
     description: Option<String>,
     cycle: Option<LinearCycleRef>,
 }
@@ -1332,7 +1404,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .context("failed to parse Linear GraphQL response")?;
 
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         let data = response.data.context("Linear GraphQL returned no data")?;
@@ -1377,9 +1456,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .client
             .post(&self.api_url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .json(&LinearGraphQLRequest {
-                query,
-            })
+            .json(&LinearGraphQLRequest { query })
             .send()
             .with_context(|| format!("failed to query Linear GraphQL at {}", self.api_url))?
             .error_for_status()
@@ -1388,7 +1465,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .context("failed to parse Linear GraphQL response")?;
 
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         let issue = match response.data {
@@ -1400,7 +1484,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         let comments = vec![TicketComment {
             author: String::new(),
             body: description.clone(),
-            created_at: issue.createdAt.unwrap_or_default(),
+            created_at: issue.created_at.unwrap_or_default(),
         }];
 
         Ok(Some(TicketDetail {
@@ -1448,7 +1532,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct IssueWithProject {
             id: String,
             project: LinearProject,
@@ -1456,7 +1540,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct LinearProject {
             id: String,
         }
@@ -1465,9 +1549,7 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .client
             .post(&self.api_url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .json(&LinearGraphQLRequest {
-                query: query_issue,
-            })
+            .json(&LinearGraphQLRequest { query: query_issue })
             .send()
             .with_context(|| format!("failed to fetch Linear issue {id}"))?
             .error_for_status()
@@ -1476,7 +1558,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .context("failed to parse Linear GraphQL response")?;
 
         if let Some(errors) = issue_response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         let issue = issue_response.data.context("Linear issue not found")?;
@@ -1495,25 +1584,26 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct WorkflowStatesData {
             project: LinearWorkflowStates,
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct LinearWorkflowStates {
-            workflowStates: LinearStatesConnection,
+            #[serde(rename = "workflowStates")]
+            workflow_states: LinearStatesConnection,
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct LinearStatesConnection {
             nodes: Vec<LinearWorkflowState>,
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct LinearWorkflowState {
             id: String,
             name: String,
@@ -1528,22 +1618,34 @@ impl holdpoint_core::TicketProvider for LinearProvider {
                 query: query_states,
             })
             .send()
-            .with_context(|| format!("failed to query Linear workflow states"))?
+            .context("failed to query Linear workflow states")?
             .error_for_status()
             .context("Linear GraphQL returned HTTP error")?
             .json()
             .context("failed to parse Linear GraphQL response")?;
 
         if let Some(errors) = states_response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         let project = states_response.data.context("Linear project not found")?;
-        let target_state_id = project.project.workflowStates.nodes
+        let target_state_id = project
+            .project
+            .workflow_states
+            .nodes
             .iter()
             .find(|s| s.type_ == target_state_type)
             .map(|s| s.id.clone())
-            .ok_or_else(|| anyhow::anyhow!("No Linear workflow state found for type '{target_state_type}'"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("No Linear workflow state found for type '{target_state_type}'")
+            })?;
 
         // Step 3: Update the issue state via issueUpdate mutation.
         let mutation = format!(
@@ -1556,19 +1658,20 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         );
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct UpdateIssueData {
-            issueUpdate: UpdatedIssue,
+            #[serde(rename = "issueUpdate")]
+            _issue_update: UpdatedIssue,
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct UpdatedIssue {
             issue: UpdatedIssueInner,
         }
 
         #[derive(Deserialize)]
-#[allow(dead_code)]
+        #[allow(dead_code)]
         struct UpdatedIssueInner {
             id: String,
             identifier: String,
@@ -1588,7 +1691,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .context("failed to parse Linear GraphQL response")?;
 
         if let Some(errors) = update_response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         Ok(())
@@ -1632,7 +1742,9 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .client
             .post(&self.api_url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .json(&LinearGraphQLRequest { query: query.to_string() })
+            .json(&LinearGraphQLRequest {
+                query: query.to_string(),
+            })
             .send()
             .with_context(|| format!("failed to query Linear cycles at {}", self.api_url))?
             .error_for_status()
@@ -1640,7 +1752,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .json()
             .context("failed to parse Linear GraphQL response")?;
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         let data = response.data.context("Linear GraphQL returned no data")?;
         let now = Utc::now();
@@ -1677,13 +1796,16 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         let team_id = self.first_team_id()?;
 
         // Map t-shirt sizing onto Linear's 0-8 estimate scale.
-        let estimate = draft.sizing.as_deref().map(|s| match s.to_uppercase().as_str() {
-            "XS" | "0" => 0,
-            "S" | "1" => 1,
-            "M" | "2" => 2,
-            "L" | "3" => 3,
-            _ => 4,
-        });
+        let estimate = draft
+            .sizing
+            .as_deref()
+            .map(|s| match s.to_uppercase().as_str() {
+                "XS" | "0" => 0,
+                "S" | "1" => 1,
+                "M" | "2" => 2,
+                "L" | "3" => 3,
+                _ => 4,
+            });
         let mut input = serde_json::json!({
             "teamId": team_id,
             "title": draft.title.trim(),
@@ -1713,7 +1835,8 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         }
         #[derive(Deserialize)]
         struct LinearCreatePayload {
-            success: bool,
+            #[serde(rename = "success")]
+            _success: bool,
             issue: Option<LinearIssue>,
         }
         let response: LinearGraphQLResponse<LinearCreateData> = self
@@ -1728,7 +1851,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .json()
             .context("failed to parse Linear GraphQL response")?;
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         let created = response
             .data
@@ -1780,7 +1910,8 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         }
         #[derive(Deserialize)]
         struct LinearCycleCreatePayload {
-            success: bool,
+            #[serde(rename = "success")]
+            _success: bool,
             cycle: Option<LinearCreatedCycle>,
         }
         #[derive(Deserialize)]
@@ -1805,7 +1936,14 @@ impl holdpoint_core::TicketProvider for LinearProvider {
             .json()
             .context("failed to parse Linear GraphQL response")?;
         if let Some(errors) = response.errors {
-            bail!("Linear GraphQL errors: {}", errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(", "));
+            bail!(
+                "Linear GraphQL errors: {}",
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         let cycle = response
             .data
@@ -1820,7 +1958,6 @@ impl holdpoint_core::TicketProvider for LinearProvider {
         })
     }
 }
-
 
 // ===========================================================================
 // Shortcut (formerly Clubhouse) provider
@@ -1848,7 +1985,11 @@ impl ShortcutProvider {
             .user_agent("holdpoint")
             .build()
             .context("failed to build Shortcut HTTP client")?;
-        Ok(Self { client, base_url, token })
+        Ok(Self {
+            client,
+            base_url,
+            token,
+        })
     }
 
     fn stories_url(&self) -> String {
@@ -2105,7 +2246,9 @@ impl holdpoint_core::TicketProvider for ShortcutProvider {
 ///
 /// Reads the `[provider]` section and returns the appropriate provider
 /// instance (or a default LocalMarkdownProvider when unconfigured).
-pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_core::TicketProvider>> {
+pub fn create_provider(
+    repo_root: &std::path::Path,
+) -> Result<Box<dyn holdpoint_core::TicketProvider>> {
     // Resolve the tickets dir: env override > config [provider].tickets_dir > repo_root.
     let config_path = repo_root.join(".holdpoint.toml");
     let mut tickets_dir = env::var("HOLDPOINT_TICKETS_DIR").ok();
@@ -2115,8 +2258,7 @@ pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_
         return Ok(Box::new(LocalMarkdownProvider::new(dir)));
     }
 
-    let raw = std::fs::read_to_string(&config_path)
-        .context("failed reading .holdpoint.toml")?;
+    let raw = std::fs::read_to_string(&config_path).context("failed reading .holdpoint.toml")?;
     let v: toml::Value = raw.parse().context("invalid TOML in .holdpoint.toml")?;
 
     if tickets_dir.is_none() {
@@ -2175,12 +2317,8 @@ pub fn create_provider(repo_root: &std::path::Path) -> Result<Box<dyn holdpoint_
             }
             Ok(Box::new(JiraProvider::new()?))
         }
-        "linear" => {
-            Ok(Box::new(LinearProvider::new()?))
-        }
-        "shortcut" => {
-            Ok(Box::new(ShortcutProvider::new()?))
-        }
+        "linear" => Ok(Box::new(LinearProvider::new()?)),
+        "shortcut" => Ok(Box::new(ShortcutProvider::new()?)),
         _ => Ok(Box::new(LocalMarkdownProvider::new(local_dir))),
     }
 }
@@ -2195,11 +2333,8 @@ mod tests {
     use holdpoint_core::TicketProvider;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "holdpoint-test-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("holdpoint-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2307,7 +2442,10 @@ mod sprints_excluded_tests {
 
     #[test]
     fn sprints_md_is_not_listed_as_a_ticket() {
-        let dir = std::env::temp_dir().join(format!("holdpoint-test-sprints-excl-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "holdpoint-test-sprints-excl-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("sprints.md"), "## Current\nstate: active\n").unwrap();
@@ -2329,7 +2467,8 @@ mod sprint_crud_tests {
     use holdpoint_core::TicketProvider;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("holdpoint-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("holdpoint-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

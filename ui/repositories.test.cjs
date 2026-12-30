@@ -29,7 +29,7 @@ async function app() {
     availableRepos = Array.from({ length: 100 }, (_, i) => '/projects/repo-' + String(i).padStart(3, '0'));
     availableRepos.push('/projects/current', '.');
     openNewTicketModal();`);
-  return { run, el: (id) => elements.get(id) };
+  return { run, el: (id) => elements.get(id), setInvoke: (invoke) => { context.window.__TAURI__ = { core: { invoke } }; } };
 }
 function check(ui, repo, checked) {
   ui.el('new-ticket-repo-options').handlers.change({ target: {
@@ -99,4 +99,25 @@ test('header displays only assigned repositories and escapes their names', async
   ui.run('renderRepoSummary({ repos: [] });');
   assert.match(ui.el('repo-summary').innerHTML, />current</);
   assert.doesNotMatch(ui.el('repo-summary').innerHTML, /repo-000/);
+});
+
+
+test('desktop task creation sends the shared ticket draft through IPC', async () => {
+  const ui = await app();
+  let submitted;
+  ui.setInvoke(async (command, args) => {
+    if (command === 'create_ticket') {
+      submitted = args.draft;
+      return { id: 'LOCAL-DESKTOP', ...submitted };
+    }
+    if (command === 'fetch_tickets') return [{ id: 'LOCAL-DESKTOP', ...submitted }];
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  ui.el('new-ticket-title').value = 'Desktop task';
+  ui.el('new-ticket-cli').value = 'codex';
+  await ui.run('createNewTicket()');
+  assert.equal(submitted.title, 'Desktop task');
+  assert.equal(submitted.agent, 'codex');
+  assert.deepEqual(Array.from(submitted.repos), ['/projects/current']);
+  assert.equal(ui.el('new-ticket-modal').hidden, true);
 });

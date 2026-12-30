@@ -14,7 +14,15 @@ Each task runs its own Claude Code or Codex process in a real `portable-pty` ses
 
 Set `HOLDPOINT_WORKSPACE` to use a different workspace root. Opening `ui/index.html` in a browser provides a UI preview; interactive sessions require the desktop backend.
 
+Click **Diff** on a task to review its uncommitted worktree changes. The read-only viewer separates staged, unstaged, and new files, supports multiple repositories, and leaves the agent running. Use **Refresh** to load recent edits. Binary files and oversized previews show an explicit notice.
+
 Terminal assets are checked in for offline use. To refresh them from the pinned packages, run `npm ci --ignore-scripts` followed by `npm run vendor`.
+
+## Desktop installers
+
+The installer workflow targets Intel Macs, Apple Silicon Macs, Windows x64, and Linux x64. Manual GitHub Actions runs generate downloadable development installers; version tags generate draft prereleases. See [desktop builds](docs/desktop-builds.md) for downloads, local packaging, and current signing and workspace setup requirements.
+
+See the [changelog](CHANGELOG.md) for the planned initial **v0.1.0 preview** and its current limitations. A push to `main` runs CI; manual installer builds and version-tagged draft releases are separate steps.
 
 ## Architecture and verification
 

@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::Path;
 
+/// Session ID, ticket ID, worktree path, agent name, and last recorded state.
+pub type StoredSession = (String, String, String, String, String);
+
 /// Persistent session store for crash recovery.
 pub struct SessionStore {
     conn: Connection,
@@ -64,7 +67,7 @@ impl SessionStore {
     }
 
     /// List all persisted sessions (for crash-recovery restore).
-    pub fn list_sessions(&self) -> Result<Vec<(String, String, String, String, String)>> {
+    pub fn list_sessions(&self) -> Result<Vec<StoredSession>> {
         let mut stmt = self
             .conn
             .prepare("SELECT session_id, ticket_id, worktree_path, agent, state FROM sessions")?;

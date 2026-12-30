@@ -3,10 +3,15 @@
   "private": true,
   "scripts": {
     "vendor": "node scripts/vendor-terminal.cjs",
-    "test": "node --test ui/*.test.cjs"
+    "test": "node --test ui/*.test.cjs scripts/*.test.cjs",
+    "tauri": "tauri",
+    "release:notes": "node scripts/release-notes.cjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
   }
 }

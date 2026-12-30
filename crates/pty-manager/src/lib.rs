@@ -15,12 +15,13 @@ use uuid::Uuid;
 /// GUI apps do not necessarily inherit the user's development PATH.
 pub fn extended_path() -> std::ffi::OsString {
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
         for path in [".local/bin", "bin", ".npm-global/bin", ".cargo/bin"] {
             dirs.push(home.join(path));
         }
     }
+    #[cfg(unix)]
     dirs.extend([
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),

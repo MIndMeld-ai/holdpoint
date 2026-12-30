@@ -119,42 +119,55 @@ impl WorktreeManager {
         }
     }
 
+    pub fn worktree_path(&self, ticket_id: &str) -> PathBuf {
+        self.worktrees_root.join(ticket_id)
+    }
+
+    /// Validate an existing task worktree without creating branches or running hooks.
+    pub fn existing_for_ticket(&self, ticket_id: &str) -> Result<PathBuf> {
+        let path = self.worktree_path(ticket_id);
+        if !path.exists() {
+            anyhow::bail!("This task has no worktree yet. Start its agent first.");
+        }
+        let actual = Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        let common = |dir: &Path| -> Result<PathBuf> {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!("Invalid Git worktree: {}", dir.display());
+            }
+            Ok(PathBuf::from(String::from_utf8(out.stdout)?.trim()).canonicalize()?)
+        };
+        if !actual.status.success()
+            || PathBuf::from(String::from_utf8(actual.stdout)?.trim()).canonicalize()?
+                != path.canonicalize()?
+            || common(&path)? != common(&self.repo_root)?
+        {
+            anyhow::bail!(
+                "Existing task directory is not a worktree of {}: {}",
+                self.repo_root.display(),
+                path.display()
+            );
+        }
+        Ok(path.canonicalize()?)
+    }
+
     /// Create a worktree + branch for a ticket, returns the worktree path.
     pub fn create_for_ticket(
         &self,
         ticket: &holdpoint_core::Ticket,
         branch: &str,
     ) -> Result<PathBuf> {
-        let path = self.worktrees_root.join(&ticket.id);
+        let path = self.worktree_path(&ticket.id);
         if path.exists() {
-            let actual = Command::new("git")
-                .arg("-C")
-                .arg(&path)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()?;
-            let common = |dir: &Path| -> Result<PathBuf> {
-                let out = Command::new("git")
-                    .arg("-C")
-                    .arg(dir)
-                    .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                    .output()?;
-                if !out.status.success() {
-                    anyhow::bail!("Invalid Git worktree: {}", dir.display());
-                }
-                Ok(PathBuf::from(String::from_utf8(out.stdout)?.trim()).canonicalize()?)
-            };
-            if !actual.status.success()
-                || PathBuf::from(String::from_utf8(actual.stdout)?.trim()).canonicalize()?
-                    != path.canonicalize()?
-                || common(&path)? != common(&self.repo_root)?
-            {
-                anyhow::bail!(
-                    "Existing task directory is not a worktree of {}: {}",
-                    self.repo_root.display(),
-                    path.display()
-                );
-            }
-            return Ok(path.canonicalize()?);
+            return self.existing_for_ticket(&ticket.id);
         }
         std::fs::create_dir_all(&self.worktrees_root)?;
         let branch_exists = Command::new("git")
@@ -235,7 +248,7 @@ impl WorktreeManager {
                 std::os::unix::fs::symlink(&src, &dest)
                     .with_context(|| format!("failed symlinking {}", dest.display()))?;
                 #[cfg(windows)]
-                std::fs::os::windows::fs::symlink_file(&src, &dest)
+                std::os::windows::fs::symlink_dir(&src, &dest)
                     .with_context(|| format!("failed symlinking {}", dest.display()))?;
             }
         }
@@ -522,3 +535,5 @@ mod session_worktree_tests {
         assert!(manager.create_for_ticket(&invalid, "task/invalid").is_err());
     }
 }
+
+pub mod diff;

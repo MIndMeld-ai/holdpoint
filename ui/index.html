@@ -63,7 +63,7 @@
           </div>
           <div class="main-actions">
             <select id="agent-select" class="agent-select" title="CLI agent" aria-label="CLI agent"></select>
-            <button class="btn ghost" id="diff-btn">Diff</button>
+            <button class="btn ghost" id="diff-btn" disabled>Diff</button>
             <button class="btn ghost" id="restart-btn">Restart</button>
             <button class="btn ghost" id="stop-btn" disabled>Stop</button>
           </div>
@@ -76,6 +76,32 @@
 
       </main>
     </div>
+  </div>
+  <div class="modal-backdrop" id="diff-modal" hidden>
+    <section class="diff-dialog" role="dialog" aria-modal="true" aria-labelledby="diff-title" aria-describedby="diff-description">
+      <div class="diff-toolbar">
+        <div class="diff-heading">
+          <h3 id="diff-title">Task changes</h3>
+          <p id="diff-description">Read-only review of uncommitted changes</p>
+        </div>
+        <button class="btn ghost" id="diff-refresh" type="button">Refresh</button>
+        <button class="btn ghost" id="diff-close" type="button">Close</button>
+      </div>
+      <div class="diff-repo-bar">
+        <label for="diff-repository">Repository</label>
+        <select id="diff-repository" class="field"></select>
+        <span id="diff-worktree" class="ticket-path"></span>
+      </div>
+      <div id="diff-status" class="diff-status" role="status"></div>
+      <div class="diff-body">
+        <nav class="diff-file-list" aria-label="Changed files"><ul id="diff-files"></ul></nav>
+        <div class="diff-preview">
+          <div id="diff-file-title" class="diff-file-title">Select a file</div>
+          <div id="diff-file-notice" class="diff-file-notice" role="status"></div>
+          <pre id="diff-patch" class="diff-patch" tabindex="0" aria-label="File diff"></pre>
+        </div>
+      </div>
+    </section>
   </div>
   <!-- New ticket modal -->
   <div class="modal-backdrop" id="new-ticket-modal" hidden>
@@ -227,6 +253,7 @@
   <script src="vendor/xterm.js"></script>
   <script src="vendor/addon-fit.js"></script>
   <script src="terminal.js"></script>
+  <script src="diff.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
